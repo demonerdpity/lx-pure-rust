@@ -693,7 +693,11 @@ impl LxPureApp {
                     this.hide_to_tray_low_memory(window, cx);
                     false
                 } else {
+                    this.close_karaoke_sessions();
+                    this.desktop_lyrics = None;
+                    this.desktop_lyrics_rx = None;
                     this.win_host = None;
+                    this.save_library();
                     true
                 }
             })
@@ -1392,6 +1396,12 @@ impl LxPureApp {
         );
     }
 
+    pub(crate) fn close_desktop_lyrics(&mut self) {
+        self.desktop_lyrics = None;
+        self.desktop_lyrics_rx = None;
+        self.last_desktop_lyrics_key.clear();
+    }
+
     pub(crate) fn sync_desktop_lyrics_window(&mut self) {
         if self.library.desktop_lyrics_enabled {
             if self.desktop_lyrics.is_none() {
@@ -1814,7 +1824,16 @@ impl LxPureApp {
         if self.sync_device.is_some() && self.sync_state == SyncState::PausedBackground {
             self.sync_state = SyncState::Connected;
         }
-        cx.notify();
+        if matches!(self.destination, Destination::Discover)
+            && self.discover_playlists.is_empty()
+            && self.discover_detail.is_none()
+            && !self.discover_loading
+        {
+            let src = self.discover_source;
+            self.load_discover_overview(src, cx);
+        } else {
+            cx.notify();
+        }
     }
 
     fn push_smtc_update(&mut self) {
@@ -1968,6 +1987,7 @@ impl LxPureApp {
                 SystemCommand::ShowWindow => self.restore_from_tray(cx),
                 SystemCommand::QuitApp => {
                     self.allow_quit = true;
+                    self.close_karaoke_sessions();
                     self.desktop_lyrics = None;
                     self.desktop_lyrics_rx = None;
                     self.win_host = None;
@@ -2313,7 +2333,9 @@ impl LxPureApp {
         self.snapshot = self.playback.snapshot();
         if self.snapshot.duration_ms > 0 {
             let frac = (self.snapshot.position_ms as f32 / self.snapshot.duration_ms as f32).clamp(0.0, 1.0);
+            self.programmatic_seek_update = true;
             self.seek_slider.update(cx, |s, cx| s.set_value(frac, window, cx));
+            self.programmatic_seek_update = false;
         }
         cx.notify();
     }
@@ -2675,6 +2697,15 @@ impl LxPureApp {
                 if matches!(this.destination, Destination::Settings) {
                     this.refresh_storage_stats();
                 }
+                if matches!(this.destination, Destination::KaraokePlaylist) {
+                    let urls: Vec<String> = this
+                        .karaoke_playlist
+                        .iter()
+                        .filter(|item| !item.cover_url.trim().is_empty())
+                        .map(|item| item.cover_url.clone())
+                        .collect();
+                    this.cache_cover_urls_async(urls, cx);
+                }
                 if matches!(this.destination, Destination::Discover)
                     && this.discover_playlists.is_empty()
                     && !this.discover_loading
@@ -2965,7 +2996,7 @@ impl LxPureApp {
                                                 .bg(p.accent)
                                                 .text_size(px(11.5))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(0x04141F))
+                                                .text_color(p.accent_fg)
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.confirm_create_playlist(window, cx);
                                                 }))
@@ -3286,7 +3317,7 @@ impl LxPureApp {
                                     .gap(px(4.))
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0x04141F))
+                                    .text_color(p.accent_fg)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.enqueue_batch_downloads(
                                             sel_for_dl.clone(),
@@ -3297,7 +3328,7 @@ impl LxPureApp {
                                     .child(
                                         Icon::new(IconName::Download)
                                             .size(px(12.))
-                                            .text_color(rgb(0x04141F)),
+                                            .text_color(p.accent_fg),
                                     )
                                     .child(format!("批量下载 ({selected_count})")),
                             )
@@ -3714,7 +3745,7 @@ impl LxPureApp {
                                                                     box_el.child(
                                                                         Icon::new(IconName::Check)
                                                                             .size(px(11.5))
-                                                                            .text_color(rgb(0x04141F)),
+                                                                            .text_color(p.accent_fg),
                                                                     )
                                                                 }),
                                                         )
@@ -4088,11 +4119,7 @@ impl LxPureApp {
         let shuffle_all = tracks.to_vec();
         let locate_all = visible_tracks.to_vec();
         let count_del = count;
-        let play_btn_fg = if p.is_dark {
-            rgb(0x04141F)
-        } else {
-            rgb(0xFFFFFF)
-        };
+        let play_btn_fg = p.accent_fg;
 
         let search_active = self.collection_search_active;
         let search_input_el = if is_local {
@@ -5139,7 +5166,9 @@ impl LxPureApp {
                             .hover(move |s| s.border_color(p.accent))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.context_menu = None;
+                                this.playlist_context_menu = None;
                                 this.full_player_open = true;
+                                this.last_auto_lyric_idx = None;
                                 cx.notify();
                             }))
                             .child(render_cover_art(cover.as_deref(), 48., 10.)),
@@ -5560,7 +5589,9 @@ impl LxPureApp {
                             .justify_center()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.context_menu = None;
+                                this.playlist_context_menu = None;
                                 this.full_player_open = true;
+                                this.last_auto_lyric_idx = None;
                                 cx.notify();
                             }))
                             .child(
@@ -5969,7 +6000,7 @@ impl LxPureApp {
                                         .bg(p.accent)
                                         .text_size(px(12.))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0x04141F))
+                                        .text_color(p.accent_fg)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.create_playlist_and_add_picker_tracks(window, cx);
                                         }))
@@ -6414,7 +6445,7 @@ impl LxPureApp {
                                         .bg(p.accent)
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0x04141F))
+                                        .text_color(p.accent_fg)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.confirm_rename_playlist(window, cx);
                                         }))
@@ -6594,7 +6625,14 @@ impl LxPureApp {
                                         ),
                                 ),
                         )
-                        .child(list),
+                        .child(
+                            div()
+                                .id("artist-picker-scroll")
+                                .w_full()
+                                .max_h(px(340.))
+                                .overflow_y_scroll()
+                                .child(list),
+                        ),
                 )
                 .into_any_element(),
         )
@@ -6708,9 +6746,86 @@ impl LxPureApp {
             );
         }
 
+        let enabled_sources: Vec<(String, String, bool)> = self
+            .sources
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| {
+                let is_cur = self
+                    .active_provider_name
+                    .as_deref()
+                    .is_some_and(|n| n == s.name);
+                (s.id.clone(), s.name.clone(), is_cur)
+            })
+            .collect();
+        let mut source_rows = v_flex().w_full().gap(px(6.));
+        for (sid, sname, is_cur) in &enabled_sources {
+            let sid_click = sid.clone();
+            let sname_label = sname.clone();
+            let cur = *is_cur;
+            source_rows = source_rows.child(
+                h_flex()
+                    .id(SharedString::from(format!("bar-source-opt-{sid}")))
+                    .w_full()
+                    .cursor_pointer()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .px(px(12.))
+                    .py(px(9.))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(if cur { p.accent_border } else { p.hairline })
+                    .bg(if cur { p.accent_soft } else { p.surface_elevated })
+                    .when(!cur, |el| el.hover(move |s| s.border_color(p.accent_border)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.switch_current_track_source(sid_click.clone(), window, cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                Icon::new(IconName::Zap)
+                                    .size(px(14.))
+                                    .text_color(if cur { p.accent } else { p.text_secondary }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_primary)
+                                    .child(sname_label),
+                            ),
+                    )
+                    .when(cur, |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(8.))
+                                .py(px(2.))
+                                .rounded(px(99.))
+                                .bg(p.accent_soft)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.accent)
+                                .child("当前"),
+                        )
+                    }),
+            );
+        }
+
         let card = v_flex()
             .id("bar-quality-sheet")
             .w(px(420.))
+            .max_h(px(620.))
             .p(px(20.))
             .rounded(px(20.))
             .bg(p.surface)
@@ -6753,7 +6868,7 @@ impl LxPureApp {
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(p.text_tertiary)
-                                    .child("切换当前曲目的音质偏好，或自动切换备选平台重新解析"),
+                                    .child("切换当前曲目的音质偏好，或直接指定自定义音源重新解析"),
                             ),
                     )
                     .child(
@@ -6779,6 +6894,24 @@ impl LxPureApp {
                     ),
             )
             .child(options)
+            .when(!enabled_sources.is_empty(), |el| {
+                el.child(div().w_full().h(px(1.)).bg(p.hairline))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_tertiary)
+                            .child("切换音源（已启用）"),
+                    )
+                    .child(
+                        div()
+                            .id("bar-source-list-scroll")
+                            .w_full()
+                            .max_h(px(160.))
+                            .overflow_y_scroll()
+                            .child(source_rows),
+                    )
+            })
             .child(div().w_full().h(px(1.)).bg(p.hairline))
             .child(
                 h_flex()
@@ -7145,13 +7278,41 @@ impl Render for LxPureApp {
                 self.schedule_karaoke_frame(window, cx);
                 self.render_karaoke_room(p, cx)
             } else if self.full_player_open {
-                h_flex()
+                div()
+                    .relative()
                     .flex_1()
                     .w_full()
                     .min_h_0()
+                    .flex()
                     .child(render_full_player(self, window, cx))
                     .when(self.queue_drawer_open, |el| {
-                        el.child(self.render_queue_drawer(p, cx))
+                        el.child(
+                            div()
+                                .id("fp-queue-overlay-backdrop")
+                                .absolute()
+                                .top(px(54.))
+                                .bottom_0()
+                                .left_0()
+                                .right_0()
+                                .bg(rgba(0x00000048))
+                                .flex()
+                                .justify_end()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.queue_drawer_open = false;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .child(self.render_queue_drawer(p, cx)),
+                                ),
+                        )
                     })
                     .into_any_element()
             } else {

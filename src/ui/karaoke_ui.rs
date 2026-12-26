@@ -409,11 +409,20 @@ impl LxPureApp {
                 .unwrap_or_else(|| "系统默认输出".to_string());
         }
 
-        // Load sidecar lyrics immediately; fetch online lyrics asynchronously if missing
+        // Load sidecar lyrics or reuse active player lyrics immediately; fetch online lyrics if still empty
         let sidecar = track
             .local_path
             .as_deref()
-            .and_then(|p| load_sidecar_lrc(Path::new(p)));
+            .and_then(|p| load_sidecar_lrc(Path::new(p)))
+            .or_else(|| {
+                let same_cur = self
+                    .snapshot
+                    .current_track
+                    .as_ref()
+                    .is_some_and(|cur| cur.id == track.id);
+                (same_cur && !self.current_lyrics().is_empty())
+                    .then(|| self.current_lyrics().clone())
+            });
         let need_lyrics = sidecar.is_none();
         room.lyrics = sidecar.unwrap_or_default();
         room.track = Some(track.clone());
@@ -421,7 +430,7 @@ impl LxPureApp {
         cx.notify();
 
         let room_id = self.karaoke_room.room_id;
-        if need_lyrics && track.local_path.is_none() {
+        if need_lyrics {
             let t_clone = track.clone();
             cx.spawn(async move |weak, cx| {
                 let fetched = cx
@@ -1181,9 +1190,14 @@ impl LxPureApp {
                         v_flex()
                             .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
                             .gap(px(3.))
                             .child(
                                 div()
+                                    .w_full()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .truncate()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_primary)
@@ -1191,6 +1205,10 @@ impl LxPureApp {
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .truncate()
                                     .text_size(px(12.))
                                     .text_color(p.text_secondary)
                                     .child(if item.album.is_empty() {
@@ -1202,6 +1220,7 @@ impl LxPureApp {
                     )
                     .child(
                         v_flex()
+                            .flex_shrink_0()
                             .items_end()
                             .gap(px(4.))
                             .child(
@@ -1231,6 +1250,7 @@ impl LxPureApp {
                     .child(
                         div()
                             .id(SharedString::from(format!("kp-sing-{}", item.song_key)))
+                            .flex_shrink_0()
                             .cursor_pointer()
                             .px(px(14.))
                             .py(px(6.))
@@ -1241,16 +1261,17 @@ impl LxPureApp {
                             .gap(px(5.))
                             .text_size(px(12.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0x04141F))
+                            .text_color(p.accent_fg)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.open_karaoke_for_track(track_sing.clone(), cx);
                             }))
-                            .child(Icon::new(IconName::MicVocal).size(px(13.)).text_color(rgb(0x04141F)))
+                            .child(Icon::new(IconName::MicVocal).size(px(13.)).text_color(p.accent_fg))
                             .child("开唱"),
                     )
                     .child(
                         div()
                             .id(SharedString::from(format!("kp-rm-{}", item.song_key)))
+                            .flex_shrink_0()
                             .cursor_pointer()
                             .size(px(28.))
                             .rounded(px(99.))

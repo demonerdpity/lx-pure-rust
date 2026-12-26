@@ -1,7 +1,7 @@
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
-    rgb, rgba, uniform_list,
+    rgba, uniform_list,
 };
 use gpui_component::{Icon, h_flex, input::Input, v_flex};
 use gpui_kit_assets::IconName;
@@ -577,11 +577,14 @@ impl LxPureApp {
                 this.discover_loading = false;
                 match res {
                     Ok(detail) => {
-                        let urls: Vec<String> = detail
+                        let mut urls: Vec<String> = detail
                             .tracks
                             .iter()
                             .filter_map(|t| t.cover_url.clone())
                             .collect();
+                        if let Some(c) = detail.cover_url.clone() {
+                            urls.insert(0, c);
+                        }
                         this.status_toast =
                             Some(format!("已加载「{}」（{} 首）", detail.name, detail.tracks.len()));
                         this.discover_detail = Some(detail);
@@ -623,11 +626,14 @@ impl LxPureApp {
                 this.discover_loading = false;
                 match res {
                     Ok(detail) => {
-                        let urls: Vec<String> = detail
+                        let mut urls: Vec<String> = detail
                             .tracks
                             .iter()
                             .filter_map(|t| t.cover_url.clone())
                             .collect();
+                        if let Some(c) = detail.cover_url.clone() {
+                            urls.insert(0, c);
+                        }
                         this.status_toast = Some(format!(
                             "已解析歌单「{}」（{} 首），可试听或一键存入自建歌单",
                             detail.name,
@@ -856,7 +862,7 @@ impl LxPureApp {
                         FontWeight::MEDIUM
                     })
                     .text_color(if active {
-                        rgb(0x04141F).into()
+                        p.accent_fg
                     } else {
                         p.text_secondary
                     })
@@ -1044,7 +1050,7 @@ impl LxPureApp {
                                 .gap(px(5.))
                                 .text_size(px(12.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(0x04141F))
+                                .text_color(p.accent_fg)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.enqueue_batch_downloads(
                                         selected_tracks.clone(),
@@ -1055,7 +1061,7 @@ impl LxPureApp {
                                 .child(
                                     Icon::new(IconName::Download)
                                         .size(px(13.))
-                                        .text_color(rgb(0x04141F)),
+                                        .text_color(p.accent_fg),
                                 )
                                 .child(format!("批量下载 ({selected_count})")),
                         )
@@ -1219,7 +1225,7 @@ impl LxPureApp {
                                                     box_el.child(
                                                         Icon::new(IconName::Check)
                                                             .size(px(11.5))
-                                                            .text_color(rgb(0x04141F)),
+                                                            .text_color(p.accent_fg),
                                                     )
                                                 }),
                                         )
@@ -1628,7 +1634,7 @@ impl LxPureApp {
                                             .text_size(px(11.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(if src.enabled {
-                                                rgb(0x04141F).into()
+                                                p.accent_fg
                                             } else {
                                                 p.text_secondary
                                             })
@@ -1757,7 +1763,7 @@ impl LxPureApp {
                                     .bg(p.accent)
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0x04141F))
+                                    .text_color(p.accent_fg)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.import_source_from_url(window, cx);
                                     }))
@@ -1935,11 +1941,11 @@ impl LxPureApp {
                             .gap(px(6.))
                             .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0x04141F))
+                            .text_color(p.accent_fg)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.run_online_search(cx);
                             }))
-                            .child(Icon::new(IconName::Search).size(px(14.)).text_color(rgb(0x04141F)))
+                            .child(Icon::new(IconName::Search).size(px(14.)).text_color(p.accent_fg))
                             .child(if self.searching { "搜索中…" } else { "搜索" }),
                     ),
             )
@@ -2094,7 +2100,7 @@ impl LxPureApp {
                                         .gap(px(6.))
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0x04141F))
+                                        .text_color(p.accent_fg)
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             if !play_all.is_empty() {
                                                 this.play_tracks(play_all.clone(), 0, window, cx);
@@ -2103,7 +2109,7 @@ impl LxPureApp {
                                         .child(
                                             Icon::new(IconName::Play)
                                                 .size(px(13.))
-                                                .text_color(rgb(0x04141F)),
+                                                .text_color(p.accent_fg),
                                         )
                                         .child("播放全部"),
                                 )
@@ -2547,7 +2553,7 @@ impl LxPureApp {
                                     .gap(px(6.))
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0x04141F))
+                                    .text_color(p.accent_fg)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         if !play_all.is_empty() {
                                             this.play_tracks(play_all.clone(), 0, window, cx);
@@ -2556,7 +2562,7 @@ impl LxPureApp {
                                     .child(
                                         Icon::new(IconName::Play)
                                             .size(px(13.))
-                                            .text_color(rgb(0x04141F)),
+                                            .text_color(p.accent_fg),
                                     )
                                     .child(format!("离线播放全部 ({item_count})")),
                             )
@@ -2766,7 +2772,7 @@ impl LxPureApp {
                                                             box_el.child(
                                                                 Icon::new(IconName::Check)
                                                                     .size(px(11.5))
-                                                                    .text_color(rgb(0x04141F)),
+                                                                    .text_color(p.accent_fg),
                                                             )
                                                         }),
                                                 )

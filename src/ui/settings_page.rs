@@ -168,6 +168,11 @@ impl LxPureApp {
             let mut dismissed = false;
             if self.confirm_dialog.take().is_some() {
                 dismissed = true;
+            } else if self.karaoke_room.open {
+                if self.karaoke_room.show_device_picker {
+                    self.karaoke_room.show_device_picker = false;
+                    dismissed = true;
+                }
             } else if self.artist_picker.take().is_some() {
                 dismissed = true;
             } else if self.renaming_playlist.take().is_some() {
@@ -182,6 +187,9 @@ impl LxPureApp {
                 dismissed = true;
             } else if self.context_menu.take().is_some() {
                 dismissed = true;
+            } else if self.queue_drawer_open {
+                self.queue_drawer_open = false;
+                dismissed = true;
             } else if self.multi_select_mode {
                 self.multi_select_mode = false;
                 self.selected_track_ids.clear();
@@ -193,6 +201,11 @@ impl LxPureApp {
             if dismissed {
                 cx.notify();
             }
+            return;
+        }
+
+        // Do not let main-player shortcuts hijack playback or navigation while inside Karaoke Room
+        if self.karaoke_room.open {
             return;
         }
 
@@ -227,6 +240,9 @@ impl LxPureApp {
         }
         if mods.secondary(cx) && !mods.alt && key_lower == "l" {
             self.full_player_open = !self.full_player_open;
+            if self.full_player_open {
+                self.last_auto_lyric_idx = None;
+            }
             self.context_menu = None;
             self.playlist_context_menu = None;
             cx.notify();
@@ -326,12 +342,22 @@ impl LxPureApp {
         let covers_dir = self.store.covers_dir();
         if let Ok(entries) = std::fs::read_dir(&stream_dir) {
             for e in entries.flatten() {
-                let _ = std::fs::remove_file(e.path());
+                let path = e.path();
+                if path.is_dir() {
+                    let _ = std::fs::remove_dir_all(&path);
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                }
             }
         }
         if let Ok(entries) = std::fs::read_dir(&covers_dir) {
             for e in entries.flatten() {
-                let _ = std::fs::remove_file(e.path());
+                let path = e.path();
+                if path.is_dir() {
+                    let _ = std::fs::remove_dir_all(&path);
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                }
             }
         }
         self.cover_cache_map.clear();
@@ -707,7 +733,7 @@ impl LxPureApp {
                         FontWeight::MEDIUM
                     })
                     .text_color(if active {
-                        rgb(0x04141F).into()
+                        p.accent_fg
                     } else {
                         p.text_secondary
                     })
@@ -916,12 +942,14 @@ impl LxPureApp {
                                                 .bg(p.success)
                                                 .text_size(px(11.5))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(0x04141F))
+                                                .text_color(p.accent_fg)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     match launch_installer(&path) {
                                                         Ok(()) => {
                                                             // Exit immediately so Setup can replace binaries without file locks.
                                                             this.allow_quit = true;
+                                                            this.close_karaoke_sessions();
+                                                            this.close_desktop_lyrics();
                                                             this.win_host = None;
                                                             this.save_library();
                                                             cx.quit();
@@ -949,7 +977,7 @@ impl LxPureApp {
                                                 .bg(p.accent)
                                                 .text_size(px(11.5))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(0x04141F))
+                                                .text_color(p.accent_fg)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.start_update_download(inst_dl.clone(), cx);
                                                 }))
@@ -1581,7 +1609,7 @@ impl LxPureApp {
                                         .bg(p.accent)
                                         .text_size(px(12.))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0x04141F))
+                                        .text_color(p.accent_fg)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.pair_and_sync_lx(window, cx);
                                         }))
@@ -1604,7 +1632,7 @@ impl LxPureApp {
                                         .bg(p.accent)
                                         .text_size(px(12.))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0x04141F))
+                                        .text_color(p.accent_fg)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.pull_lx_sync_now(cx);
                                         }))
@@ -1764,7 +1792,7 @@ impl LxPureApp {
                                     .text_color(if self.karaoke_config.resolved_pymss_model()
                                         == KaraokePymssModel::BsRoformerHyperAceV2
                                     {
-                                        rgb(0x04141F).into()
+                                        p.accent_fg
                                     } else {
                                         p.text_secondary
                                     })
@@ -1795,7 +1823,7 @@ impl LxPureApp {
                                     .text_color(if self.karaoke_config.resolved_pymss_model()
                                         == KaraokePymssModel::DualityKara2
                                     {
-                                        rgb(0x04141F).into()
+                                        p.accent_fg
                                     } else {
                                         p.text_secondary
                                     })
@@ -1816,10 +1844,26 @@ impl LxPureApp {
                             .justify_between()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.karaoke_config.use_pymss_gpu = !this.karaoke_config.use_pymss_gpu;
-                                this.karaoke_store.save_config(&this.karaoke_config);
+                                let _ = this.karaoke_store.save_config(&this.karaoke_config);
                                 cx.notify();
                             }))
-                            .child("优先使用 pymss GPU（关闭或不可用时用本机 CPU Inst_Main）")
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_primary)
+                                            .child("优先使用 pymss GPU 算力"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_tertiary)
+                                            .child("关闭或显卡扩展不可用时自动使用本机 CPU Inst_Main 分离模型"),
+                                    ),
+                            )
                             .child(Self::render_switch_pill(p, self.karaoke_config.use_pymss_gpu)),
                     )
                     .child(
@@ -1889,7 +1933,7 @@ impl LxPureApp {
                                     .bg(p.accent)
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0x04141F))
+                                    .text_color(p.accent_fg)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.save_karaoke_server_settings(cx);
                                     }))
