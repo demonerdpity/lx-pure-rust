@@ -78,8 +78,16 @@ pub fn render_full_player(app: &LxPureApp, cx: &mut Context<LxPureApp>) -> impl 
     let badge_text = track.and_then(|t| t.format_badge.clone());
     let cover = track.and_then(|t| t.cover_path.as_deref());
 
-    let primary_bg = rgb(ambient.primary_rgb);
-    let secondary_bg = rgb(ambient.secondary_rgb);
+    let primary_bg = if app.fluid_ambient_bg() {
+        rgb(ambient.primary_rgb)
+    } else {
+        rgb(0x10131C)
+    };
+    let secondary_bg = if app.fluid_ambient_bg() {
+        rgb(ambient.secondary_rgb)
+    } else {
+        rgb(0x090B10)
+    };
 
     v_flex()
         .size_full()
@@ -378,7 +386,13 @@ pub fn render_full_player(app: &LxPureApp, cx: &mut Context<LxPureApp>) -> impl 
                 )
                 .child(
                     // Right column: Immersive synced lyrics window
-                    render_lyrics_pane(&lyrics.lines, active_idx, snap.position_ms, cx),
+                    render_lyrics_pane(
+                        &lyrics.lines,
+                        active_idx,
+                        snap.position_ms,
+                        app.show_translation_lyrics(),
+                        cx,
+                    ),
                 ),
         )
 }
@@ -387,6 +401,7 @@ fn render_lyrics_pane(
     lines: &[LyricLine],
     active_idx: Option<usize>,
     position_ms: u64,
+    show_translation: bool,
     cx: &mut Context<LxPureApp>,
 ) -> impl IntoElement {
     if lines.is_empty() {
@@ -481,17 +496,19 @@ fn render_lyrics_pane(
                     this.seek_to_ms(time_ms, window, cx);
                 }))
                 .child(main_line_el)
-                .when_some(line.translation.as_ref(), |el, trans| {
-                    el.child(
-                        div()
-                            .text_size(if is_active { px(14.5) } else { px(12.5) })
-                            .text_color(if is_active {
-                                rgba(0xFFFFFFB3)
-                            } else {
-                                rgba(0xFFFFFF44)
-                            })
-                            .child(trans.clone()),
-                    )
+                .when(show_translation, |el| {
+                    el.when_some(line.translation.as_ref(), |el, trans| {
+                        el.child(
+                            div()
+                                .text_size(if is_active { px(14.5) } else { px(12.5) })
+                                .text_color(if is_active {
+                                    rgba(0xFFFFFFB3)
+                                } else {
+                                    rgba(0xFFFFFF44)
+                                })
+                                .child(trans.clone()),
+                        )
+                    })
                 }),
         );
     }

@@ -26,6 +26,11 @@ pub struct LibraryData {
     pub play_mode: PlayMode,
     pub preferred_quality: AudioQuality,
     pub is_dark: bool,
+    pub fluid_ambient_bg: bool,
+    pub show_translation_lyrics: bool,
+    pub auto_fallback_source: bool,
+    pub close_to_tray: bool,
+    pub disable_auto_play_on_launch: bool,
 }
 
 impl Default for LibraryData {
@@ -40,6 +45,11 @@ impl Default for LibraryData {
             play_mode: PlayMode::ListLoop,
             preferred_quality: AudioQuality::Q320k,
             is_dark: true,
+            fluid_ambient_bg: true,
+            show_translation_lyrics: true,
+            auto_fallback_source: true,
+            close_to_tray: true,
+            disable_auto_play_on_launch: true,
         }
     }
 }

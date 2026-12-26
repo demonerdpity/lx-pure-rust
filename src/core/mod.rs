@@ -6,3 +6,5 @@ pub mod models;
 pub mod player;
 pub mod sources;
 pub mod store;
+pub mod sync;
+pub mod updater;

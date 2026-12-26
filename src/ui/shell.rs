@@ -1,7 +1,7 @@
 use gpui::{
-    AnyElement, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Subscription, Styled, Window,
-    div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, rgb,
+    AnyElement, AppContext, Context, Entity, FocusHandle, FontWeight, InteractiveElement,
+    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Subscription,
+    Styled, Window, div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, rgb,
 };
 use gpui_component::{
     Icon, Theme, ThemeMode, TitleBar, h_flex,
@@ -11,7 +11,8 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use crate::core::catalog::{ensure_cached_cover, fetch_lyrics};
@@ -25,9 +26,15 @@ use crate::core::models::{
 use crate::core::player::{PlaybackController, PlaybackSnapshot};
 use crate::core::sources::{SourceStore, StoredSource, resolve_playable_url};
 use crate::core::store::{LibraryData, LibraryStore};
+use crate::core::sync::{LxSyncDevice, SyncDeviceStore, SyncState, push_favorite_delta};
+use crate::core::updater::UpdateCheckResult;
 use crate::native::audio::{AudioCapabilities, NativeAudioApi};
 use crate::native::karaoke::NativeKaraokeApi;
-use crate::native::media::NativeMediaApi;
+use crate::native::media::{NativeMediaApi, SmtcStatus};
+use crate::native::win_host::{
+    HotkeyAction, HotkeyBindings, HotkeyStore, MediaMetaUpdate, SystemCommand, WinSystemHost,
+    find_window_by_title, hide_window, restore_window,
+};
 use crate::ui::online_pages::SearchScope;
 use crate::ui::player_full::{play_mode_icon, render_cover_art, render_full_player};
 use crate::ui::theme::LxPalette;
@@ -81,7 +88,7 @@ impl Destination {
             Self::KaraokePlaylist => "加入即后台排队分离人声，支持本机 GPU 与云端缓存同步（Batch 5 接入）",
             Self::Playlist(_) => "自建精选歌单 · 点击任意曲目立即无隙播放",
             Self::Sources => "内置 QuickJS 沙箱运行自定义 LX 音源脚本（支持链接/本地 .js 导入）",
-            Self::Settings => "音频输出、K 歌服务、热键录制与数据同步配置（Batch 4–5 接入）",
+            Self::Settings => "音频输出、托盘低内存模式、全局快捷键、云同步与自动更新",
         }
     }
 }
@@ -176,10 +183,34 @@ pub struct LxPureApp {
     pub(crate) source_url_input: Entity<InputState>,
     pub(crate) search_input: Entity<InputState>,
     pub(crate) share_url_input: Entity<InputState>,
+    pub(crate) sync_address_input: Entity<InputState>,
+    pub(crate) sync_code_input: Entity<InputState>,
     seek_slider: Entity<SliderState>,
     volume_slider: Entity<SliderState>,
     is_scrubbing: bool,
     _subscriptions: Vec<Subscription>,
+
+    // Batch 4 system, hotkeys, sync & updater state
+    pub(crate) win_host: Option<WinSystemHost>,
+    sys_rx: Option<Receiver<SystemCommand>>,
+    pub(crate) hotkey_store: HotkeyStore,
+    pub(crate) hotkey_bindings: HotkeyBindings,
+    pub(crate) recording_hotkey: Option<HotkeyAction>,
+    pub(crate) hotkey_error: Option<String>,
+    pub(crate) hotkey_focus: FocusHandle,
+    pub(crate) sync_store: SyncDeviceStore,
+    pub(crate) sync_device: Option<LxSyncDevice>,
+    pub(crate) sync_state: SyncState,
+    pub(crate) update_checking: bool,
+    pub(crate) update_result: Option<UpdateCheckResult>,
+    pub(crate) update_downloading: bool,
+    pub(crate) update_download_progress: f32,
+    pub(crate) update_downloaded_path: Option<PathBuf>,
+    pub(crate) storage_downloads_bytes: u64,
+    pub(crate) storage_cache_bytes: u64,
+    allow_quit: bool,
+    window_hidden: bool,
+    last_smtc_key: String,
 
     diagnostics: NativeDiagnostics,
 }
@@ -197,6 +228,24 @@ impl LxPureApp {
         }
         let download_quality = library.preferred_quality;
 
+        let hotkey_store = HotkeyStore::default_store();
+        let hotkey_bindings = hotkey_store.load();
+        let (win_host, sys_rx) = match WinSystemHost::start(hotkey_bindings.clone(), true) {
+            Ok((host, rx)) => (Some(host), Some(rx)),
+            Err(err) => {
+                tracing::warn!("Failed to start WinSystemHost: {err:#}");
+                (None, None)
+            }
+        };
+        let sync_store = SyncDeviceStore::default_store();
+        let sync_device = sync_store.load();
+        let sync_state = if sync_device.is_some() {
+            SyncState::Connected
+        } else {
+            SyncState::Disconnected
+        };
+        let hotkey_focus = cx.focus_handle();
+
         Theme::change(
             if library.is_dark {
                 ThemeMode::Dark
@@ -206,6 +255,9 @@ impl LxPureApp {
             Some(window),
             cx,
         );
+        if let (Some(hwnd), Ok(api)) = (find_window_by_title("轻雪音乐"), NativeMediaApi::global()) {
+            api.set_window_chrome(hwnd, library.is_dark, true);
+        }
 
         let playback = PlaybackController::new(false, library.volume, library.play_mode);
         let snapshot = playback.snapshot();
@@ -220,6 +272,11 @@ impl LxPureApp {
         let share_url_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("粘贴网易云 / QQ / 酷我歌单链接或 ID…")
         });
+        let sync_address_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("https://sync.example.com（洛雪同步服务地址）")
+        });
+        let sync_code_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("连接码（首次配对）"));
 
         let seek_slider = cx.new(|_| SliderState::new().min(0.0).max(1.0).step(0.001).default_value(0.0));
         let volume_slider = cx.new(|_| {
@@ -303,7 +360,24 @@ impl LxPureApp {
             }
         }));
 
-        // 100 ms playback poller: updates scrub position, detects gapless handoff / track finish
+        // Intercept window close button to hide to system tray & trim memory when enabled
+        let weak_close = cx.weak_entity();
+        window.on_window_should_close(cx, move |_window, cx| {
+            let Some(entity) = weak_close.upgrade() else {
+                return true;
+            };
+            entity.update(cx, |this, cx| {
+                if !this.allow_quit && this.library.close_to_tray && this.win_host.is_some() {
+                    this.hide_to_tray_low_memory(cx);
+                    false
+                } else {
+                    this.win_host = None;
+                    true
+                }
+            })
+        });
+
+        // 100 ms playback + system command (tray / SMTC / hotkeys) poller
         let weak_self = cx.weak_entity();
         let win_handle = window.window_handle();
         cx.spawn(async move |_, cx| loop {
@@ -323,7 +397,19 @@ impl LxPureApp {
         })
         .detach();
 
-        Self {
+        // Non-blocking startup update check after 2 seconds
+        let weak_upd = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = cx.update(|cx| {
+                if let Some(entity) = weak_upd.upgrade() {
+                    entity.update(cx, |this, cx| this.check_for_updates(false, cx));
+                }
+            });
+        })
+        .detach();
+
+        let mut app = Self {
             store,
             library,
             source_store,
@@ -363,12 +449,36 @@ impl LxPureApp {
             source_url_input,
             search_input,
             share_url_input,
+            sync_address_input,
+            sync_code_input,
             seek_slider,
             volume_slider,
             is_scrubbing: false,
             _subscriptions: subscriptions,
+            win_host,
+            sys_rx,
+            hotkey_store,
+            hotkey_bindings,
+            recording_hotkey: None,
+            hotkey_error: None,
+            hotkey_focus,
+            sync_store,
+            sync_device,
+            sync_state,
+            update_checking: false,
+            update_result: None,
+            update_downloading: false,
+            update_download_progress: 0.0,
+            update_downloaded_path: None,
+            storage_downloads_bytes: 0,
+            storage_cache_bytes: 0,
+            allow_quit: false,
+            window_hidden: false,
+            last_smtc_key: String::new(),
             diagnostics: NativeDiagnostics::probe(),
-        }
+        };
+        app.refresh_storage_stats();
+        app
     }
 
     pub fn snapshot(&self) -> &PlaybackSnapshot {
@@ -401,6 +511,80 @@ impl LxPureApp {
 
     pub fn volume_slider(&self) -> &Entity<SliderState> {
         &self.volume_slider
+    }
+
+    pub fn fluid_ambient_bg(&self) -> bool {
+        self.library.fluid_ambient_bg
+    }
+
+    pub fn show_translation_lyrics(&self) -> bool {
+        self.library.show_translation_lyrics
+    }
+
+    pub(crate) fn hide_to_tray_low_memory(&mut self, cx: &mut Context<Self>) {
+        if let Some(hwnd) = find_window_by_title("轻雪音乐") {
+            hide_window(hwnd);
+            self.window_hidden = true;
+            // Drop transient UI caches so background playback uses minimal memory
+            self.search_results.clear();
+            self.discover_playlists.clear();
+            self.cover_cache_map.clear();
+            if self.sync_device.is_some() {
+                self.sync_state = SyncState::PausedBackground;
+            }
+            cx.spawn(async move |_, cx| {
+                cx.background_executor().timer(Duration::from_millis(1200)).await;
+                if let Ok(api) = NativeMediaApi::global() {
+                    api.trim_working_set();
+                }
+            })
+            .detach();
+            cx.notify();
+        }
+    }
+
+    fn restore_from_tray(&mut self, cx: &mut Context<Self>) {
+        if let Some(hwnd) = find_window_by_title("轻雪音乐") {
+            restore_window(hwnd);
+        }
+        self.window_hidden = false;
+        if self.sync_device.is_some() && self.sync_state == SyncState::PausedBackground {
+            self.sync_state = SyncState::Connected;
+        }
+        cx.notify();
+    }
+
+    fn push_smtc_update(&mut self) {
+        let Some(host) = self.win_host.as_ref() else {
+            return;
+        };
+        let track = self.snapshot.current_track.as_ref();
+        let status = match track {
+            None => SmtcStatus::Closed,
+            Some(_) if self.snapshot.is_playing => SmtcStatus::Playing,
+            Some(_) => SmtcStatus::Paused,
+        };
+        let can_nav = self.snapshot.queue_len > 1;
+        let title = track.map(|t| t.title.clone()).unwrap_or_default();
+        let artist = track.map(|t| t.artist.clone()).unwrap_or_default();
+        let bucket = self.snapshot.position_ms / 5_000;
+        let key = format!(
+            "{:?}|{}|{}|{}|{}|{}",
+            status, can_nav, title, artist, self.snapshot.duration_ms, bucket
+        );
+        if key == self.last_smtc_key {
+            return;
+        }
+        self.last_smtc_key = key;
+        host.update_media(MediaMetaUpdate {
+            status,
+            can_prev: track.is_some() && (can_nav || self.snapshot.position_ms > 3_000),
+            can_next: can_nav,
+            title,
+            artist,
+            position_ms: self.snapshot.position_ms,
+            duration_ms: self.snapshot.duration_ms,
+        });
     }
 
     pub fn set_full_player(&mut self, open: bool, cx: &mut Context<Self>) {
@@ -504,6 +688,36 @@ impl LxPureApp {
     }
 
     fn on_playback_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 1. Drain tray / SMTC / global hotkey commands
+        let mut commands = Vec::new();
+        if let Some(rx) = self.sys_rx.as_ref() {
+            while let Ok(cmd) = rx.try_recv() {
+                commands.push(cmd);
+            }
+        }
+        for cmd in commands {
+            match cmd {
+                SystemCommand::ShowWindow => self.restore_from_tray(cx),
+                SystemCommand::QuitApp => {
+                    self.allow_quit = true;
+                    self.win_host = None;
+                    self.save_library();
+                    cx.quit();
+                    return;
+                }
+                SystemCommand::TogglePlayPause => self.toggle_play_pause(cx),
+                SystemCommand::SetPlaying(want_play) => {
+                    if self.snapshot.is_playing != want_play {
+                        self.toggle_play_pause(cx);
+                    }
+                }
+                SystemCommand::Previous => self.play_prev(window, cx),
+                SystemCommand::Next => self.play_next(window, cx),
+                SystemCommand::SeekMs(ms) => self.seek_to_ms(ms, window, cx),
+            }
+        }
+
+        // 2. Poll native gapless playback engine
         let (snap, advanced) = self.playback.poll();
         let pending_online = self.playback.take_pending_online();
         let changed = snap.position_ms != self.snapshot.position_ms
@@ -517,11 +731,12 @@ impl LxPureApp {
         } else if let Some((idx, track)) = pending_online {
             self.resolve_and_play_online_at(idx, track, window, cx);
         }
-        if !self.is_scrubbing && self.snapshot.duration_ms > 0 && changed {
+        self.push_smtc_update();
+        if !self.window_hidden && !self.is_scrubbing && self.snapshot.duration_ms > 0 && changed {
             let frac = (self.snapshot.position_ms as f32 / self.snapshot.duration_ms as f32).clamp(0.0, 1.0);
             self.seek_slider.update(cx, |s, cx| s.set_value(frac, window, cx));
         }
-        if changed {
+        if changed && !self.window_hidden {
             cx.notify();
         }
     }
@@ -759,19 +974,27 @@ impl LxPureApp {
 
     pub fn toggle_current_favorite(&mut self, cx: &mut Context<Self>) {
         if let Some(track) = self.snapshot.current_track.clone() {
-            self.library.toggle_favorite(&track);
-            self.save_library();
-            cx.notify();
+            self.toggle_track_favorite(&track, cx);
         }
     }
 
     pub(crate) fn toggle_track_favorite(&mut self, track: &Track, cx: &mut Context<Self>) {
-        self.library.toggle_favorite(track);
+        let added = self.library.toggle_favorite(track);
         self.save_library();
+        if let Some(device) = self.sync_device.clone() {
+            let track_clone = track.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err(err) = push_favorite_delta(&device, &track_clone, added) {
+                        tracing::debug!("LX Sync favorite delta skipped: {err:#}");
+                    }
+                })
+                .detach();
+        }
         cx.notify();
     }
 
-    fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.library.is_dark = !self.library.is_dark;
         Theme::change(
             if self.library.is_dark {
@@ -782,6 +1005,9 @@ impl LxPureApp {
             Some(window),
             cx,
         );
+        if let (Some(hwnd), Ok(api)) = (find_window_by_title("轻雪音乐"), NativeMediaApi::global()) {
+            api.set_window_chrome(hwnd, self.library.is_dark, true);
+        }
         self.save_library();
         cx.notify();
     }
@@ -1021,6 +1247,10 @@ impl LxPureApp {
                 this.adding_track_to_playlist = None;
                 this.multi_select_mode = false;
                 this.selected_track_ids.clear();
+                this.recording_hotkey = None;
+                if matches!(this.destination, Destination::Settings) {
+                    this.refresh_storage_stats();
+                }
                 if matches!(this.destination, Destination::Discover)
                     && this.discover_playlists.is_empty()
                     && !this.discover_loading
@@ -2048,6 +2278,9 @@ impl LxPureApp {
             Destination::Downloads => {
                 container = container.child(self.render_downloads_page(p, cx));
             }
+            Destination::Settings => {
+                container = container.child(self.render_settings_page(p, cx));
+            }
             _ => {
                 container = container.child(
                     v_flex()
@@ -2067,13 +2300,13 @@ impl LxPureApp {
                                 .text_size(px(15.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text_primary)
-                                .child(format!("{} · 待后续批次接入", self.destination.title(&self.library))),
+                                .child(format!("{} · Batch 5 接入", self.destination.title(&self.library))),
                         )
                         .child(
                             div()
                                 .text_size(px(12.5))
                                 .text_color(p.text_secondary)
-                                .child("系统托盘/热键/同步与完整桌面 K 歌将在 Batch 4–5 依次接入。"),
+                                .child("完整桌面 K 歌套件（pymss GPU 常驻服务、120Hz 音准画布、专业 KTV 耳返与实时升降调）将在第五批接入。"),
                         ),
                 );
             }
@@ -2486,6 +2719,8 @@ impl Render for LxPureApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
         v_flex()
+            .track_focus(&self.hotkey_focus)
+            .on_key_down(cx.listener(Self::on_window_key_down))
             .size_full()
             .bg(p.background)
             .text_color(p.text_primary)
