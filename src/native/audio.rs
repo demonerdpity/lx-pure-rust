@@ -3,9 +3,12 @@ use libloading::Library;
 use std::ffi::{CString, c_char, c_float, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use super::find_native_dll;
+use crate::core::range_stream::HttpRangeStream;
+
+type LxReadAtFn = unsafe extern "C" fn(*mut c_void, u64, *mut c_void, c_int) -> c_int;
 
 pub struct NativeAudioApi {
     _lib: Library,
@@ -16,6 +19,7 @@ pub struct NativeAudioApi {
     lx_audio_free: unsafe extern "C" fn(*mut c_void),
     lx_audio_open: unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int,
     lx_audio_open_w: unsafe extern "C" fn(*mut c_void, *const u16) -> c_int,
+    lx_audio_open_range: unsafe extern "C" fn(*mut c_void, c_int, u64, LxReadAtFn, *mut c_void) -> c_int,
     lx_audio_queue_path_w: unsafe extern "C" fn(*mut c_void, *const u16, *mut i64) -> c_int,
     lx_audio_cancel_queue: unsafe extern "C" fn(*mut c_void) -> c_int,
     lx_audio_unload: unsafe extern "C" fn(*mut c_void),
@@ -66,6 +70,7 @@ impl NativeAudioApi {
                 lx_audio_free: *lib.get(b"lx_audio_free\0")?,
                 lx_audio_open: *lib.get(b"lx_audio_open\0")?,
                 lx_audio_open_w: *lib.get(b"lx_audio_open_w\0")?,
+                lx_audio_open_range: *lib.get(b"lx_audio_open_range\0")?,
                 lx_audio_queue_path_w: *lib.get(b"lx_audio_queue_path_w\0")?,
                 lx_audio_cancel_queue: *lib.get(b"lx_audio_cancel_queue\0")?,
                 lx_audio_unload: *lib.get(b"lx_audio_unload\0")?,
@@ -101,21 +106,53 @@ impl NativeAudioApi {
 pub struct NativeAudioPlayer {
     api: &'static NativeAudioApi,
     handle: *mut c_void,
+    active_range: Option<Arc<HttpRangeStream>>,
 }
 
 // Safety: Handle is owned exclusively and callers synchronize access via Mutex/single owner.
 unsafe impl Send for NativeAudioPlayer {}
+
+unsafe extern "C" fn range_read_trampoline(
+    opaque: *mut c_void,
+    offset: u64,
+    out: *mut c_void,
+    wanted: c_int,
+) -> c_int {
+    if opaque.is_null() || out.is_null() || wanted <= 0 {
+        return -1;
+    }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        let stream = &*(opaque as *const HttpRangeStream);
+        let slice = std::slice::from_raw_parts_mut(out as *mut u8, wanted as usize);
+        stream.read_at(offset, slice)
+    }));
+    result.unwrap_or(-1)
+}
 
 impl NativeAudioPlayer {
     pub fn new(silent: bool) -> Result<Self> {
         let api = NativeAudioApi::global()?;
         let handle = unsafe { (api.lx_audio_new)(if silent { 1 } else { 0 }) };
         ensure!(!handle.is_null(), "Failed to initialize native audio device");
-        Ok(Self { api, handle })
+        Ok(Self {
+            api,
+            handle,
+            active_range: None,
+        })
+    }
+
+    /// Stops any range-backed source, unloads it, and only then releases the stream.
+    fn release_source(&mut self) {
+        if let Some(old) = self.active_range.as_ref() {
+            old.stop();
+        }
+        unsafe { (self.api.lx_audio_unload)(self.handle) };
+        self.active_range = None;
     }
 
     pub fn open(&mut self, path: &Path) -> Result<i64> {
         ensure!(path.is_file(), "Audio file does not exist: {}", path.display());
+        self.release_source();
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let code = unsafe { (self.api.lx_audio_open_w)(self.handle, wide.as_ptr()) };
         if code != 0 {
@@ -125,6 +162,26 @@ impl NativeAudioPlayer {
             } else {
                 anyhow::bail!("Failed to open audio (code {code})");
             }
+        }
+        Ok(self.duration_ms())
+    }
+
+    pub fn open_range(&mut self, stream: Arc<HttpRangeStream>) -> Result<i64> {
+        self.release_source();
+        self.active_range = Some(Arc::clone(&stream));
+        let opaque = Arc::as_ptr(self.active_range.as_ref().expect("active range")) as *mut c_void;
+        let code = unsafe {
+            (self.api.lx_audio_open_range)(
+                self.handle,
+                stream.format(),
+                stream.length(),
+                range_read_trampoline,
+                opaque,
+            )
+        };
+        if code != 0 {
+            self.active_range = None;
+            anyhow::bail!("Failed to open audio range (code {code})");
         }
         Ok(self.duration_ms())
     }
@@ -148,7 +205,7 @@ impl NativeAudioPlayer {
     }
 
     pub fn unload(&mut self) {
-        unsafe { (self.api.lx_audio_unload)(self.handle) };
+        self.release_source();
     }
 
     pub fn play(&mut self) -> Result<()> {
@@ -198,9 +255,13 @@ impl NativeAudioPlayer {
 
 impl Drop for NativeAudioPlayer {
     fn drop(&mut self) {
+        if let Some(old) = self.active_range.as_ref() {
+            old.stop();
+        }
         if !self.handle.is_null() {
             unsafe { (self.api.lx_audio_free)(self.handle) };
             self.handle = std::ptr::null_mut();
         }
+        self.active_range = None;
     }
 }

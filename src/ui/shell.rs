@@ -3,12 +3,12 @@ use gpui::{
     ImageCache, ImageCacheError, ImageCacheItem, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, ObjectFit, ParentElement, Render, RenderImage, Resource, SharedString,
     StatefulInteractiveElement, Styled, StyledImage, Subscription, UniformListScrollHandle, Window,
-    div, image_cache, img, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, rgb,
-    rgba, uniform_list,
+    WindowControlArea, div, image_cache, img, linear_color_stop, linear_gradient,
+    prelude::FluentBuilder as _, px, rgb, rgba, uniform_list,
 };
 use std::cmp::Ordering;
 use gpui_component::{
-    Icon, Theme, ThemeMode, TitleBar, h_flex,
+    Icon, Theme, ThemeMode, h_flex,
     input::{Input, InputEvent, InputState},
     slider::{Slider, SliderEvent, SliderState},
     v_flex,
@@ -32,6 +32,7 @@ use crate::core::models::{
     PlaylistDetailResult, Track,
 };
 use crate::core::player::{PlaybackController, PlaybackSnapshot};
+use crate::core::range_stream::HttpRangeStream;
 use crate::core::sources::{SourceStore, StoredSource, resolve_playable_url};
 use crate::core::store::{LibraryData, LibraryStore};
 use crate::core::sync::{LxSyncDevice, SyncDeviceStore, SyncState, push_favorite_delta};
@@ -128,9 +129,9 @@ impl ImageCache for BoundedImageCache {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FullPlayerTab {
-    Lyrics,
-    Info,
-    Queue,
+    Split,
+    Cover,
+    AlbumArtist,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -387,7 +388,8 @@ pub struct LxPureApp {
     pub(crate) lyric_scroll: UniformListScrollHandle,
     pub(crate) lyric_manual_until: Option<Instant>,
     pub(crate) last_auto_lyric_idx: Option<usize>,
-    queue_drawer_open: bool,
+    pub(crate) queue_drawer_open: bool,
+    pub(crate) active_provider_name: Option<String>,
     creating_playlist: bool,
     pub(crate) playlist_picker_tracks: Option<Vec<Track>>,
     pub(crate) confirm_dialog: Option<ConfirmDialog>,
@@ -433,6 +435,7 @@ pub struct LxPureApp {
     seek_slider: Entity<SliderState>,
     volume_slider: Entity<SliderState>,
     is_scrubbing: bool,
+    programmatic_seek_update: bool,
     _subscriptions: Vec<Subscription>,
 
     // Batch 4 system, hotkeys, sync & updater state
@@ -642,6 +645,9 @@ impl LxPureApp {
             },
         ));
         subscriptions.push(cx.subscribe(&seek_slider, |this, _, event: &SliderEvent, cx| {
+            if this.programmatic_seek_update {
+                return;
+            }
             match event {
                 SliderEvent::Change(_) => {
                     this.is_scrubbing = true;
@@ -745,7 +751,7 @@ impl LxPureApp {
             lyric_generation: 0,
             destination: Destination::Library,
             full_player_open: false,
-            full_player_tab: FullPlayerTab::Lyrics,
+            full_player_tab: FullPlayerTab::Split,
             sleep_timer: SleepTimer::Off,
             sleep_timer_open: false,
             quality_sheet_open: false,
@@ -759,6 +765,7 @@ impl LxPureApp {
             lyric_manual_until: None,
             last_auto_lyric_idx: None,
             queue_drawer_open: false,
+            active_provider_name: None,
             creating_playlist: false,
             playlist_picker_tracks: None,
             confirm_dialog: None,
@@ -801,6 +808,7 @@ impl LxPureApp {
             seek_slider,
             volume_slider,
             is_scrubbing: false,
+            programmatic_seek_update: false,
             _subscriptions: subscriptions,
             win_host,
             sys_rx,
@@ -1180,6 +1188,35 @@ impl LxPureApp {
         self.resolve_and_play_online_at(idx, track, window, cx);
     }
 
+    pub fn switch_current_track_source(
+        &mut self,
+        source_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.quality_sheet_open = false;
+        let Some(idx) = self.snapshot.current_index else {
+            return;
+        };
+        let Some(mut track) = self.snapshot.current_track.clone() else {
+            return;
+        };
+        if track.source == MusicSource::Local {
+            self.show_toast("本地音频无需切换音源", cx);
+            return;
+        }
+        // Promote the chosen source to the front of self.sources so resolve_playable_url tries it first
+        if let Some(pos) = self.sources.iter().position(|s| s.id == source_id) {
+            if pos > 0 {
+                let picked = self.sources.remove(pos);
+                self.sources.insert(0, picked);
+                let _ = self.source_store.save(&self.sources);
+            }
+        }
+        track.local_path = None;
+        self.resolve_and_play_online_at(idx, track, window, cx);
+    }
+
     pub fn retry_current_track_alternate_source(
         &mut self,
         window: &mut Window,
@@ -1283,10 +1320,6 @@ impl LxPureApp {
                 .update(cx, |input, cx| input.set_value("", window, cx));
             self.show_toast(format!("歌单已重命名为「{next_name}」"), cx);
         }
-    }
-
-    pub fn play_queue_snapshot(&self) -> Vec<Track> {
-        self.playback.queue().to_vec()
     }
 
     pub fn shuffle_play_tracks(
@@ -1842,6 +1875,9 @@ impl LxPureApp {
     }
 
     fn on_track_started(&mut self, track: &Track, window: &mut Window, cx: &mut Context<Self>) {
+        if track.source == MusicSource::Local {
+            self.active_provider_name = None;
+        }
         self.library.record_recent(track);
         self.save_library();
         let sidecar = track
@@ -1853,7 +1889,9 @@ impl LxPureApp {
 
         let cover_local = self.resolved_cover_for(track);
         self.ambient = extract_ambient_colors(cover_local.as_deref().map(Path::new));
+        self.programmatic_seek_update = true;
         self.seek_slider.update(cx, |s, cx| s.set_value(0.0, window, cx));
+        self.programmatic_seek_update = false;
         self.status_toast = None;
 
         // Fetch online lyrics & cover art in background when missing locally.
@@ -2049,7 +2087,7 @@ impl LxPureApp {
         if !ui_visible {
             return;
         }
-        let step_ms = if self.full_player_open { 100 } else { 500 };
+        let step_ms = if self.full_player_open { 180 } else { 500 };
         let pos_bucket = self.snapshot.position_ms / step_ms;
         let bucket_changed = pos_changed && pos_bucket != self.last_ui_pos_bucket;
         if state_changed || bucket_changed {
@@ -2057,8 +2095,10 @@ impl LxPureApp {
             if !self.is_scrubbing && self.snapshot.duration_ms > 0 {
                 let frac = (self.snapshot.position_ms as f32 / self.snapshot.duration_ms as f32)
                     .clamp(0.0, 1.0);
+                self.programmatic_seek_update = true;
                 self.seek_slider
                     .update(cx, |s, cx| s.set_value(frac, window, cx));
+                self.programmatic_seek_update = false;
             }
             cx.notify();
         } else if toast_expired {
@@ -2110,8 +2150,8 @@ impl LxPureApp {
         let sources = self.sources.clone();
         let auto_fallback = self.library.auto_fallback_source;
         let cache_dir = self.download_store.stream_cache_dir();
-        let covers_dir = self.store.covers_dir();
-        self.status_toast = Some(format!("正在解析并完整缓存「{}」…", track.title));
+        let pages_dir = cache_dir.join("pages");
+        self.status_toast = Some(format!("正在连接音源「{}」…", track.title));
         cx.notify();
 
         let win_handle = window.window_handle();
@@ -2120,16 +2160,14 @@ impl LxPureApp {
                 .background_executor()
                 .spawn(async move {
                     let resolved = resolve_playable_url(&sources, &track, preferred, auto_fallback)?;
-                    let local_file = stage_stream_file(&track.id, &resolved.url, &cache_dir)?;
-                    let cover_path = track
-                        .cover_path
-                        .clone()
-                        .or_else(|| {
-                            track
-                                .cover_url
-                                .as_deref()
-                                .and_then(|u| ensure_cached_cover(u, &covers_dir))
-                        });
+                    // Prefer instant 64 KiB HTTP 206 range streaming (exact parity with original desktop);
+                    // only fall back to staged file caching for M4A/OGG/OPUS or servers without HTTP 206.
+                    let range_stream = HttpRangeStream::probe(&resolved.url, Some(&pages_dir));
+                    let local_file = if range_stream.is_none() {
+                        Some(stage_stream_file(&track.id, &resolved.url, &cache_dir)?)
+                    } else {
+                        None
+                    };
                     let mut ready = track;
                     if ready.id != resolved.resolved_track.id
                         && !ready
@@ -2139,10 +2177,9 @@ impl LxPureApp {
                     {
                         ready.alternates.insert(0, resolved.resolved_track);
                     }
-                    ready.local_path = Some(local_file.to_string_lossy().into_owned());
-                    ready.cover_path = cover_path;
+                    ready.local_path = local_file.map(|p| p.to_string_lossy().into_owned());
                     ready.format_badge = Some(resolved.quality.downloaded_label().to_string());
-                    anyhow::Ok((ready, resolved.source_name, resolved.quality))
+                    anyhow::Ok((ready, range_stream, resolved.source_name, resolved.quality))
                 })
                 .await;
 
@@ -2152,14 +2189,14 @@ impl LxPureApp {
                         return;
                     }
                     match res {
-                        Ok((ready_track, src_name, q)) => {
-                            if let (Some(url), Some(cp)) =
-                                (ready_track.cover_url.clone(), ready_track.cover_path.clone())
-                            {
-                                this.cover_cache_map.insert(url, cp);
-                            }
-                            if let Some(started) = this.playback.play_resolved_at(index, ready_track)
-                            {
+                        Ok((ready_track, range_stream, src_name, q)) => {
+                            let started = if let Some(stream) = range_stream {
+                                this.playback.play_resolved_range_at(index, ready_track, stream)
+                            } else {
+                                this.playback.play_resolved_at(index, ready_track)
+                            };
+                            if let Some(started) = started {
+                                this.active_provider_name = Some(src_name.clone());
                                 this.snapshot = this.playback.snapshot();
                                 this.on_track_started(&started, window, cx);
                                 this.status_toast = Some(format!(
@@ -2465,74 +2502,131 @@ impl LxPureApp {
         cx.notify();
     }
 
-    fn render_title_bar(&self, p: LxPalette, cx: &mut Context<Self>) -> impl IntoElement {
-        TitleBar::new()
+    fn render_title_bar(&self, p: LxPalette, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_max = window.is_maximized();
+        // Frameless title bar where ONLY the middle spacer carries WindowControlArea::Drag,
+        // so the theme toggle and all controls never have clicks swallowed on Windows.
+        h_flex()
+            .w_full()
+            .h(px(36.))
+            .flex_shrink_0()
+            .pl(px(12.))
+            .pr(px(0.))
             .bg(p.sidebar)
             .border_b_1()
             .border_color(p.hairline)
+            .items_center()
             .child(
                 h_flex()
-                    .w_full()
+                    .flex_shrink_0()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag)
                     .items_center()
-                    .justify_between()
-                    .pr(px(8.))
+                    .gap(px(8.))
                     .child(
-                        h_flex()
+                        div()
+                            .size(px(21.))
+                            .rounded(px(6.))
+                            .bg(linear_gradient(
+                                135.,
+                                linear_color_stop(rgb(0x38BDF8), 0.),
+                                linear_color_stop(rgb(0x6366F1), 1.),
+                            ))
+                            .flex()
                             .items_center()
-                            .gap(px(8.))
+                            .justify_center()
                             .child(
-                                div()
-                                    .size(px(21.))
-                                    .rounded(px(6.))
-                                    .bg(linear_gradient(
-                                        135.,
-                                        linear_color_stop(rgb(0x38BDF8), 0.),
-                                        linear_color_stop(rgb(0x6366F1), 1.),
-                                    ))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        Icon::new(IconName::Music2)
-                                            .size(px(12.))
-                                            .text_color(rgb(0xFFFFFF)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child("轻雪音乐"),
+                                Icon::new(IconName::Music2)
+                                    .size(px(12.))
+                                    .text_color(rgb(0xFFFFFF)),
                             ),
                     )
                     .child(
-                        h_flex()
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child("轻雪音乐"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .h_full()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .id("theme-toggle")
+                            .cursor_pointer()
+                            .size(px(28.))
+                            .mr(px(4.))
+                            .rounded(px(7.))
+                            .hover(move |s| s.bg(p.surface_hover))
+                            .flex()
                             .items_center()
-                            .gap(px(6.))
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_theme(window, cx);
+                            }))
                             .child(
-                                div()
-                                    .id("theme-toggle")
-                                    .cursor_pointer()
-                                    .size(px(26.))
-                                    .rounded(px(7.))
-                                    .hover(move |s| s.bg(p.surface_hover))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_theme(window, cx);
-                                    }))
-                                    .child(
-                                        Icon::new(if self.library.is_dark {
-                                            IconName::Sun
-                                        } else {
-                                            IconName::Moon
-                                        })
-                                        .size(px(13.5))
-                                        .text_color(p.text_secondary),
-                                    ),
+                                Icon::new(if self.library.is_dark {
+                                    IconName::Sun
+                                } else {
+                                    IconName::Moon
+                                })
+                                .size(px(14.))
+                                .text_color(p.text_secondary),
                             ),
+                    )
+                    .child(
+                        div()
+                            .id("main-win-min")
+                            .w(px(40.))
+                            .h_full()
+                            .window_control_area(WindowControlArea::Min)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.surface_hover))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(Icon::new(IconName::Minus).size(px(12.5)).text_color(p.text_secondary)),
+                    )
+                    .child(
+                        div()
+                            .id("main-win-max")
+                            .w(px(40.))
+                            .h_full()
+                            .window_control_area(WindowControlArea::Max)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.surface_hover))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(if is_max { IconName::Copy } else { IconName::Square })
+                                    .size(px(11.))
+                                    .text_color(p.text_secondary),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("main-win-close")
+                            .w(px(42.))
+                            .h_full()
+                            .window_control_area(WindowControlArea::Close)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(0xE11D48)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(Icon::new(IconName::X).size(px(13.)).text_color(p.text_secondary)),
                     ),
             )
     }
@@ -3934,13 +4028,14 @@ impl LxPureApp {
                 let mut row_el = h_flex().gap(px(0.));
                 for col in 0..2 {
                     let path = covers[row * 2 + col].clone();
-                    row_el = row_el.child(
-                        div().size(px(60.)).overflow_hidden().child(
-                            img(PathBuf::from(path))
-                                .size(px(60.))
-                                .object_fit(ObjectFit::Cover),
-                        ),
-                    );
+                    let tile = img(PathBuf::from(path))
+                        .size(px(60.))
+                        .object_fit(ObjectFit::Cover)
+                        .when(row == 0 && col == 0, |el| el.rounded_tl(px(16.)))
+                        .when(row == 0 && col == 1, |el| el.rounded_tr(px(16.)))
+                        .when(row == 1 && col == 0, |el| el.rounded_bl(px(16.)))
+                        .when(row == 1 && col == 1, |el| el.rounded_br(px(16.)));
+                    row_el = row_el.child(div().size(px(60.)).overflow_hidden().child(tile));
                 }
                 rows = rows.child(row_el);
             }
@@ -4811,23 +4906,51 @@ impl LxPureApp {
                             .child(format!("播放队列 ({queue_len})")),
                     )
                     .child(
-                        div()
-                            .id("close-queue-drawer")
-                            .cursor_pointer()
-                            .size(px(26.))
-                            .rounded(px(99.))
-                            .hover(move |s| s.bg(p.surface_hover))
-                            .flex()
+                        h_flex()
                             .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.queue_drawer_open = false;
-                                cx.notify();
-                            }))
+                            .gap(px(6.))
+                            .when(queue_len > 0, |el| {
+                                el.child(
+                                    div()
+                                        .id("clear-queue-drawer")
+                                        .cursor_pointer()
+                                        .px(px(8.))
+                                        .py(px(3.))
+                                        .rounded(px(99.))
+                                        .hover(move |s| s.bg(p.surface_hover))
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_secondary)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.request_confirm(
+                                                "清空播放队列",
+                                                "确定清空当前播放队列吗？当前播放将被停止。",
+                                                "确认清空",
+                                                ConfirmAction::ClearPlaybackQueue,
+                                                cx,
+                                            );
+                                        }))
+                                        .child("清空"),
+                                )
+                            })
                             .child(
-                                Icon::new(IconName::X)
-                                    .size(px(14.))
-                                    .text_color(p.text_secondary),
+                                div()
+                                    .id("close-queue-drawer")
+                                    .cursor_pointer()
+                                    .size(px(26.))
+                                    .rounded(px(99.))
+                                    .hover(move |s| s.bg(p.surface_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.queue_drawer_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::X)
+                                            .size(px(14.))
+                                            .text_color(p.text_secondary),
+                                    ),
                             ),
                     ),
             )
@@ -7016,7 +7139,7 @@ impl Render for LxPureApp {
             .text_color(p.text_primary)
             .font_family("Microsoft YaHei UI")
             .when(show_standard_titlebar, |el| {
-                el.child(self.render_title_bar(p, cx))
+                el.child(self.render_title_bar(p, window, cx))
             })
             .child(if self.karaoke_room.open {
                 self.schedule_karaoke_frame(window, cx);

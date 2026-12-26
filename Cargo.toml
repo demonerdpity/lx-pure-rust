@@ -1,6 +1,6 @@
 [package]
 name = "lx-pure-rust"
-version = "0.3.1"
+version = "1.0.0"
 edition = "2024"
 description = "LX Pure Music Desktop — Native Rust + GPUI Edition"
 

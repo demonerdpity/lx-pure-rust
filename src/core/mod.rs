@@ -7,6 +7,7 @@ pub mod local_music;
 pub mod lyrics;
 pub mod models;
 pub mod player;
+pub mod range_stream;
 pub mod sources;
 pub mod store;
 pub mod sync;

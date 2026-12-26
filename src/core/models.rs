@@ -413,19 +413,26 @@ impl ParsedLyrics {
     }
 }
 
-/// Two darkened ambient colors (24-bit `0xRRGGBB`) derived from cover art,
-/// tuned so crisp white lyrics stay high-contrast in the full-screen player.
+/// Three vivid album-derived ambient colors (24-bit `0xRRGGBB`) inspired by Apple Music /
+/// original LX Pure Desktop (`DesktopAmbientColorExtractor.kt`), tuned so white typography stays legible.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AmbientColors {
     pub primary_rgb: u32,
     pub secondary_rgb: u32,
+    #[serde(default = "default_ambient_accent")]
+    pub accent_rgb: u32,
+}
+
+fn default_ambient_accent() -> u32 {
+    0x5AB0CF
 }
 
 impl Default for AmbientColors {
     fn default() -> Self {
         Self {
-            primary_rgb: 0x162238,
-            secondary_rgb: 0x0D111C,
+            primary_rgb: 0x32455D,
+            secondary_rgb: 0x2B3C46,
+            accent_rgb: 0x5AB0CF,
         }
     }
 }

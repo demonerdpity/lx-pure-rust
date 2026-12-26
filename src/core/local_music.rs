@@ -74,55 +74,119 @@ pub fn scan_folders(folders: &[String], covers_dir: &Path) -> Vec<Track> {
     tracks
 }
 
-/// Derives two darkened ambient colors (`0xRRGGBB`) from cover art for white-text readability.
+/// Derives a vivid 3-tone album palette (`primary_rgb`, `secondary_rgb`, `accent_rgb`)
+/// using the exact 12-hue HSL bucketing algorithm from original LX Pure Desktop
+/// (`DesktopAmbientColorExtractor.kt`), ignoring near-black, near-white (e.g. white album borders),
+/// and low-saturation grey pixels so covers produce rich Apple-Music-style ambient glows.
 pub fn extract_ambient_colors(cover_path: Option<&Path>) -> AmbientColors {
+    const HUE_BUCKETS: usize = 12;
+    const HUE_BUCKET_WIDTH: f32 = 360.0 / HUE_BUCKETS as f32;
+
     let Some(path) = cover_path else {
         return AmbientColors::default();
     };
     let Ok(img) = image::open(path) else {
         return AmbientColors::default();
     };
-    let small = img.resize_exact(16, 16, FilterType::Triangle).to_rgb8();
+    let small = img.resize_exact(24, 24, FilterType::Triangle).to_rgb8();
 
-    let mut sum = [0f32; 3];
-    let mut avg_luma = 0f32;
-    let mut pixels: Vec<[f32; 3]> = Vec::with_capacity(256);
-    for pixel in small.pixels() {
-        let rgb = [pixel[0] as f32, pixel[1] as f32, pixel[2] as f32];
-        sum[0] += rgb[0];
-        sum[1] += rgb[1];
-        sum[2] += rgb[2];
-        avg_luma += luma(rgb);
-        pixels.push(rgb);
+    #[derive(Clone, Copy, Default)]
+    struct HueAcc {
+        weight: f32,
+        r: f32,
+        g: f32,
+        b: f32,
     }
-    let count = pixels.len().max(1) as f32;
-    let avg = [sum[0] / count, sum[1] / count, sum[2] / count];
-    avg_luma /= count;
-
-    // Secondary tone comes from the darker half of the artwork for a richer gradient.
-    let mut shadow = [0f32; 3];
-    let mut shadow_count = 0f32;
-    for rgb in &pixels {
-        if luma(*rgb) < avg_luma {
-            shadow[0] += rgb[0];
-            shadow[1] += rgb[1];
-            shadow[2] += rgb[2];
-            shadow_count += 1.0;
+    impl HueAcc {
+        fn add(&mut self, r: f32, g: f32, b: f32, w: f32) {
+            self.weight += w;
+            self.r += r * w;
+            self.g += g * w;
+            self.b += b * w;
+        }
+        fn avg_hsl(&self) -> (f32, f32, f32) {
+            if self.weight <= 0.0 {
+                return (0.0, 0.0, 0.0);
+            }
+            rgb_to_hsl(self.r / self.weight, self.g / self.weight, self.b / self.weight)
         }
     }
-    let secondary_src = if shadow_count > 0.0 {
-        [
-            shadow[0] / shadow_count,
-            shadow[1] / shadow_count,
-            shadow[2] / shadow_count,
-        ]
+
+    let mut buckets = [HueAcc::default(); HUE_BUCKETS];
+    let mut accent_buckets = [HueAcc::default(); HUE_BUCKETS];
+    let mut sampled_pixels = 0usize;
+    let mut colored_pixels = 0usize;
+
+    for pixel in small.pixels() {
+        sampled_pixels += 1;
+        let r = pixel[0] as f32 / 255.0;
+        let g = pixel[1] as f32 / 255.0;
+        let b = pixel[2] as f32 / 255.0;
+        let (hue, sat, light) = rgb_to_hsl(r, g, b);
+        if !(0.08..=0.92).contains(&light) || sat < 0.14 {
+            continue;
+        }
+        colored_pixels += 1;
+
+        let idx = ((hue / HUE_BUCKET_WIDTH) as usize).min(HUE_BUCKETS - 1);
+        let mid_brightness = (1.0 - (light - 0.48).abs() * 1.8).clamp(0.2, 1.0);
+        buckets[idx].add(r, g, b, sat * mid_brightness);
+        if (0.32..=0.86).contains(&light) {
+            accent_buckets[idx].add(r, g, b, sat * (0.35 + light));
+        }
+    }
+
+    if sampled_pixels == 0 || colored_pixels < (sampled_pixels / 30).max(3) {
+        return AmbientColors::default();
+    }
+
+    let primary_idx = buckets
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.weight.total_cmp(&b.1.weight))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    if buckets[primary_idx].weight <= 1e-5 {
+        return AmbientColors::default();
+    }
+    let (p_h, p_s, p_l) = buckets[primary_idx].avg_hsl();
+    let primary_rgb = hsl_to_rgb24(p_h, p_s.clamp(0.38, 0.72), p_l.clamp(0.24, 0.42));
+
+    let secondary_idx = buckets
+        .iter()
+        .enumerate()
+        .filter(|(i, b)| *i != primary_idx && b.weight > 1e-5)
+        .filter(|(_, b)| hue_distance(b.avg_hsl().0, p_h) >= 35.0)
+        .max_by(|a, b| a.1.weight.total_cmp(&b.1.weight))
+        .map(|(i, _)| i);
+    let secondary_rgb = if let Some(si) = secondary_idx {
+        let (s_h, s_s, s_l) = buckets[si].avg_hsl();
+        hsl_to_rgb24(s_h, s_s.clamp(0.30, 0.64), s_l.clamp(0.20, 0.36))
     } else {
-        [avg[0] * 0.6, avg[1] * 0.6, avg[2] * 0.6]
+        hsl_to_rgb24(
+            (p_h + 35.0) % 360.0,
+            (p_s * 0.9).clamp(0.30, 0.64),
+            (p_l - 0.05).clamp(0.20, 0.36),
+        )
+    };
+
+    let accent_idx = accent_buckets
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.weight > 1e-5)
+        .max_by(|a, b| a.1.weight.total_cmp(&b.1.weight))
+        .map(|(i, _)| i);
+    let accent_rgb = if let Some(ai) = accent_idx {
+        let (a_h, a_s, a_l) = accent_buckets[ai].avg_hsl();
+        hsl_to_rgb24(a_h, a_s.clamp(0.55, 0.85), a_l.clamp(0.50, 0.68))
+    } else {
+        hsl_to_rgb24((p_h + 155.0) % 360.0, p_s.clamp(0.55, 0.85), 0.58)
     };
 
     AmbientColors {
-        primary_rgb: dark_hex(avg, 0.21, 0.07),
-        secondary_rgb: dark_hex(secondary_src, 0.11, 0.03),
+        primary_rgb,
+        secondary_rgb,
+        accent_rgb,
     }
 }
 
@@ -209,29 +273,51 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-fn luma(rgb: [f32; 3]) -> f32 {
-    0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+fn hue_distance(a: f32, b: f32) -> f32 {
+    let diff = (a - b).abs() % 360.0;
+    if diff > 180.0 { 360.0 - diff } else { diff }
 }
 
-/// Scales `rgb` (0..=255 per channel) into a dark tone whose luma sits within
-/// `[min_luma, max_luma]` (0..=1) and whose strongest channel never exceeds 110.
-fn dark_hex(rgb: [f32; 3], max_luma: f32, min_luma: f32) -> u32 {
-    const MAX_CHANNEL: f32 = 110.0;
-    let mut color = rgb;
-    let current = luma(color) / 255.0;
-    if current > max_luma {
-        color = color.map(|v| v * max_luma / current);
+fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    let d = max - min;
+    if d <= 1e-5 {
+        return (0.0, 0.0, l);
     }
-    let peak = color[0].max(color[1]).max(color[2]);
-    if peak > MAX_CHANNEL {
-        color = color.map(|v| v * MAX_CHANNEL / peak);
-    }
-    let current = luma(color) / 255.0;
-    if current > 0.0 && current < min_luma {
-        color = color.map(|v| (v * min_luma / current).min(MAX_CHANNEL));
-    }
-    let [r, g, b] = color.map(|v| v.round().clamp(0.0, 255.0) as u32);
-    (r << 16) | (g << 8) | b
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
+    let h_raw = if (max - r).abs() <= 1e-6 {
+        60.0 * (((g - b) / d) % 6.0)
+    } else if (max - g).abs() <= 1e-6 {
+        60.0 * (((b - r) / d) + 2.0)
+    } else {
+        60.0 * (((r - g) / d) + 4.0)
+    };
+    ((h_raw + 360.0) % 360.0, s.clamp(0.0, 1.0), l.clamp(0.0, 1.0))
+}
+
+fn hsl_to_rgb24(hue: f32, sat: f32, light: f32) -> u32 {
+    let c = (1.0 - (2.0 * light - 1.0).abs()) * sat;
+    let sector = ((hue % 360.0) + 360.0) % 360.0 / 60.0;
+    let x = c * (1.0 - (sector % 2.0 - 1.0).abs());
+    let (r, g, b) = match sector as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = light - c * 0.5;
+    let ri = ((r + m).clamp(0.0, 1.0) * 255.0).round() as u32;
+    let gi = ((g + m).clamp(0.0, 1.0) * 255.0).round() as u32;
+    let bi = ((b + m).clamp(0.0, 1.0) * 255.0).round() as u32;
+    (ri << 16) | (gi << 8) | bi
 }
 
 /// Writes a minimal valid 44.1 kHz mono 16-bit PCM WAV of `duration_ms` length.
@@ -364,14 +450,31 @@ mod tests {
         let colors = extract_ambient_colors(Some(Path::new(&cover_a)));
         assert_ne!(colors, AmbientColors::default());
         assert_ne!(colors.primary_rgb, colors.secondary_rgb);
+        assert_ne!(colors.primary_rgb, colors.accent_rgb);
+        // Primary & secondary stay dark enough for crisp white typography (L <= 0.45)
         for hex in [colors.primary_rgb, colors.secondary_rgb] {
-            let r = (hex >> 16) & 0xff;
-            let g = (hex >> 8) & 0xff;
-            let b = hex & 0xff;
-            assert!(r.max(g).max(b) <= 110);
-            let l = luma([r as f32, g as f32, b as f32]) / 255.0;
-            assert!(l <= 0.22, "ambient tone too bright: luma={l}");
+            let r = ((hex >> 16) & 0xff) as f32 / 255.0;
+            let g = ((hex >> 8) & 0xff) as f32 / 255.0;
+            let b = (hex & 0xff) as f32 / 255.0;
+            let (_, sat, light) = rgb_to_hsl(r, g, b);
+            assert!(sat >= 0.25, "ambient tone too desaturated: sat={sat}");
+            assert!(light <= 0.45, "ambient tone too bright: light={light}");
         }
+
+        // White border around a vibrant center must not wash out the extracted hue
+        let mut framed = image::RgbImage::from_pixel(240, 240, image::Rgb([252, 252, 252]));
+        for y in 60..180 {
+            for x in 60..180 {
+                framed.put_pixel(x, y, image::Rgb([30, 140, 220]));
+            }
+        }
+        let framed_path = dir.join("framed.jpg");
+        framed.save(&framed_path).unwrap();
+        let framed_colors = extract_ambient_colors(Some(&framed_path));
+        assert_ne!(framed_colors, AmbientColors::default());
+        let fr = ((framed_colors.primary_rgb >> 16) & 0xff) as i32;
+        let fb = (framed_colors.primary_rgb & 0xff) as i32;
+        assert!(fb > fr + 20, "expected blue dominant tone, got {:06x}", framed_colors.primary_rgb);
 
         assert_eq!(extract_ambient_colors(None), AmbientColors::default());
         assert_eq!(

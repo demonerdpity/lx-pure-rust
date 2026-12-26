@@ -1,7 +1,9 @@
 use rand::Rng;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::models::{PlayMode, Track};
+use super::range_stream::HttpRangeStream;
 use crate::native::audio::NativeAudioPlayer;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -253,6 +255,44 @@ impl PlaybackController {
         }
         self.pending_online_index = None;
         self.open_and_play(index)
+    }
+
+    /// Plays an online track directly through an aligned HTTP range stream.
+    pub fn play_resolved_range_at(
+        &mut self,
+        index: usize,
+        track: Track,
+        stream: Arc<HttpRangeStream>,
+    ) -> Option<Track> {
+        if let Some(slot) = self.queue.get_mut(index) {
+            *slot = track.clone();
+        } else {
+            return None;
+        }
+        self.pending_online_index = None;
+        let started = (|| -> Result<u64, String> {
+            self.take_player_or_init()?;
+            let player = self.player.as_mut().expect("player initialized");
+            let opened_ms = player.open_range(stream).map_err(|e| format!("{e:#}"))?;
+            player.play().map_err(|e| format!("{e:#}"))?;
+            Ok(opened_ms.max(0) as u64)
+        })();
+        match started {
+            Ok(opened_ms) => {
+                self.current_index = Some(index);
+                self.queued_next = None;
+                self.last_position_ms = 0;
+                self.duration_ms = if opened_ms > 0 {
+                    opened_ms
+                } else {
+                    track.duration_ms
+                };
+                self.is_playing = true;
+                self.last_error = None;
+                Some(track)
+            }
+            Err(err) => self.fail_playback(err),
+        }
     }
 
     /// Consumes a deferred online-track advance triggered when the previous track ended.
