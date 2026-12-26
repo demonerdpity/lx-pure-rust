@@ -17,6 +17,8 @@ use std::time::Duration;
 
 use crate::core::catalog::{ensure_cached_cover, fetch_lyrics};
 use crate::core::downloads::{DownloadRecord, DownloadStore, DownloadTaskState, stage_stream_file};
+use crate::core::karaoke_models::{KaraokeLocalStore, KaraokePlaylistItem, KaraokeServerConfig};
+use crate::core::karaoke_prep::{KaraokeQueueManager, PymssAddonStatus};
 use crate::core::local_music::{extract_ambient_colors, scan_folders};
 use crate::core::lyrics::load_sidecar_lrc;
 use crate::core::models::{
@@ -35,6 +37,7 @@ use crate::native::win_host::{
     HotkeyAction, HotkeyBindings, HotkeyStore, MediaMetaUpdate, SystemCommand, WinSystemHost,
     find_window_by_title, hide_window, restore_window,
 };
+use crate::ui::karaoke_ui::KaraokeRoomState;
 use crate::ui::online_pages::SearchScope;
 use crate::ui::player_full::{play_mode_icon, render_cover_art, render_full_player};
 use crate::ui::theme::LxPalette;
@@ -85,7 +88,7 @@ impl Destination {
             Self::LocalMusic => "零延迟本地无损 FLAC / WAV / MP3 / OGG / OPUS 播放",
             Self::Downloads => "多选批量下载、音质自动向下兼容与离线标识",
             Self::Recent => "按播放时间倒序记录的历史足迹",
-            Self::KaraokePlaylist => "加入即后台排队分离人声，支持本机 GPU 与云端缓存同步（Batch 5 接入）",
+            Self::KaraokePlaylist => "加入即后台排队分离人声，支持本机 RTX GPU 与云端缓存同步",
             Self::Playlist(_) => "自建精选歌单 · 点击任意曲目立即无隙播放",
             Self::Sources => "内置 QuickJS 沙箱运行自定义 LX 音源脚本（支持链接/本地 .js 导入）",
             Self::Settings => "音频输出、托盘低内存模式、全局快捷键、云同步与自动更新",
@@ -185,6 +188,8 @@ pub struct LxPureApp {
     pub(crate) share_url_input: Entity<InputState>,
     pub(crate) sync_address_input: Entity<InputState>,
     pub(crate) sync_code_input: Entity<InputState>,
+    pub(crate) karaoke_url_input: Entity<InputState>,
+    pub(crate) karaoke_token_input: Entity<InputState>,
     seek_slider: Entity<SliderState>,
     volume_slider: Entity<SliderState>,
     is_scrubbing: bool,
@@ -211,6 +216,15 @@ pub struct LxPureApp {
     allow_quit: bool,
     window_hidden: bool,
     last_smtc_key: String,
+
+    // Batch 5 Desktop Karaoke suite state
+    pub(crate) karaoke_store: KaraokeLocalStore,
+    pub(crate) karaoke_config: KaraokeServerConfig,
+    pub(crate) karaoke_playlist: Vec<KaraokePlaylistItem>,
+    pub(crate) karaoke_queue: KaraokeQueueManager,
+    pub(crate) karaoke_room: KaraokeRoomState,
+    pub(crate) pymss_status: Option<PymssAddonStatus>,
+    pub(crate) karaoke_health_text: Option<String>,
 
     diagnostics: NativeDiagnostics,
 }
@@ -277,6 +291,27 @@ impl LxPureApp {
         });
         let sync_code_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("连接码（首次配对）"));
+        let karaoke_store = KaraokeLocalStore::default();
+        let karaoke_config = karaoke_store.load_config();
+        let karaoke_playlist = karaoke_store.list_playlist();
+        let karaoke_queue = KaraokeQueueManager::new(karaoke_store.clone());
+        karaoke_queue.refresh_statuses(&karaoke_playlist);
+        let init_k_url = karaoke_config.server_url.clone();
+        let init_k_tok = karaoke_config.api_token.clone();
+        let karaoke_url_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("K 歌服务地址（可选，https://...）");
+            if !init_k_url.is_empty() {
+                s.set_value(init_k_url, window, cx);
+            }
+            s
+        });
+        let karaoke_token_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("访问密钥 Token");
+            if !init_k_tok.is_empty() {
+                s.set_value(init_k_tok, window, cx);
+            }
+            s
+        });
 
         let seek_slider = cx.new(|_| SliderState::new().min(0.0).max(1.0).step(0.001).default_value(0.0));
         let volume_slider = cx.new(|_| {
@@ -397,13 +432,16 @@ impl LxPureApp {
         })
         .detach();
 
-        // Non-blocking startup update check after 2 seconds
+        // Non-blocking startup update check + pymss GPU status probe
         let weak_upd = cx.weak_entity();
         cx.spawn(async move |_, cx| {
             cx.background_executor().timer(Duration::from_secs(2)).await;
             let _ = cx.update(|cx| {
                 if let Some(entity) = weak_upd.upgrade() {
-                    entity.update(cx, |this, cx| this.check_for_updates(false, cx));
+                    entity.update(cx, |this, cx| {
+                        this.refresh_pymss_status_async(cx);
+                        this.check_for_updates(false, cx);
+                    });
                 }
             });
         })
@@ -451,6 +489,8 @@ impl LxPureApp {
             share_url_input,
             sync_address_input,
             sync_code_input,
+            karaoke_url_input,
+            karaoke_token_input,
             seek_slider,
             volume_slider,
             is_scrubbing: false,
@@ -475,6 +515,13 @@ impl LxPureApp {
             allow_quit: false,
             window_hidden: false,
             last_smtc_key: String::new(),
+            karaoke_store,
+            karaoke_config,
+            karaoke_playlist,
+            karaoke_queue,
+            karaoke_room: KaraokeRoomState::default(),
+            pymss_status: None,
+            karaoke_health_text: None,
             diagnostics: NativeDiagnostics::probe(),
         };
         app.refresh_storage_stats();
@@ -1320,6 +1367,11 @@ impl LxPureApp {
             (!self.downloads.is_empty()).then(|| self.downloads.len().to_string());
         let enabled_sources = self.sources.iter().filter(|s| s.enabled).count();
         let sources_badge = (enabled_sources > 0).then(|| format!("{enabled_sources} 启用"));
+        let karaoke_badge = if self.karaoke_playlist.is_empty() {
+            Some("K歌".to_string())
+        } else {
+            Some(self.karaoke_playlist.len().to_string())
+        };
 
         let mut playlist_rows = v_flex().gap(px(2.));
         for pl in &self.library.playlists {
@@ -1356,7 +1408,7 @@ impl LxPureApp {
                     .child(self.render_sidebar_item(p, Destination::LocalMusic, IconName::FolderOpen, "本地音乐".into(), local_badge, cx))
                     .child(self.render_sidebar_item(p, Destination::Downloads, IconName::Download, "离线下载".into(), dl_badge, cx))
                     .child(self.render_sidebar_item(p, Destination::Recent, IconName::AudioLines, "最近播放".into(), recent_badge, cx))
-                    .child(self.render_sidebar_item(p, Destination::KaraokePlaylist, IconName::MicVocal, "卡拉OK歌单".into(), Some("K歌".into()), cx))
+                    .child(self.render_sidebar_item(p, Destination::KaraokePlaylist, IconName::MicVocal, "卡拉OK歌单".into(), karaoke_badge, cx))
                     .child(
                         h_flex()
                             .w_full()
@@ -1600,11 +1652,16 @@ impl LxPureApp {
             let tracks_for_play = tracks.clone();
             let track_for_fav = track.clone();
             let track_for_pl = track.clone();
+            let track_for_k = track.clone();
+            let track_for_kpl = track.clone();
+            let in_kpl = self.is_in_karaoke_playlist(track);
             let remove_pl_id = playlist_id_for_remove.clone();
             let track_id_remove = track.id.clone();
             let row_id = SharedString::from(format!("track-row-{idx}-{}", track.id));
             let fav_id = SharedString::from(format!("track-fav-{idx}-{}", track.id));
             let add_id = SharedString::from(format!("track-add-{idx}-{}", track.id));
+            let k_id = SharedString::from(format!("track-k-{idx}-{}", track.id));
+            let kpl_id = SharedString::from(format!("track-kpl-{idx}-{}", track.id));
             let rm_id = SharedString::from(format!("track-rm-{idx}-{}", track.id));
 
             rows = rows.child(
@@ -1735,6 +1792,38 @@ impl LxPureApp {
                                 cx.notify();
                             }))
                             .child(Icon::new(IconName::Plus).size(px(14.)).text_color(p.text_secondary)),
+                    )
+                    .child(
+                        div()
+                            .id(k_id)
+                            .cursor_pointer()
+                            .size(px(28.))
+                            .rounded(px(99.))
+                            .hover(move |s| s.bg(p.surface_elevated))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_karaoke_for_track(track_for_k.clone(), cx);
+                            }))
+                            .child(Icon::new(IconName::MicVocal).size(px(14.)).text_color(p.accent)),
+                    )
+                    .child(
+                        div()
+                            .id(kpl_id)
+                            .cursor_pointer()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(6.))
+                            .bg(if in_kpl { p.accent_soft } else { p.surface_elevated })
+                            .text_size(px(10.))
+                            .text_color(if in_kpl { p.accent } else { p.text_tertiary })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_karaoke_playlist_track(&track_for_kpl, cx);
+                            }))
+                            .child(if in_kpl { "已点K" } else { "+K单" }),
                     )
                     .when_some(remove_pl_id, |el, pl_id| {
                         el.child(
@@ -2278,37 +2367,11 @@ impl LxPureApp {
             Destination::Downloads => {
                 container = container.child(self.render_downloads_page(p, cx));
             }
+            Destination::KaraokePlaylist => {
+                container = container.child(self.render_karaoke_playlist_page(p, cx));
+            }
             Destination::Settings => {
                 container = container.child(self.render_settings_page(p, cx));
-            }
-            _ => {
-                container = container.child(
-                    v_flex()
-                        .flex_1()
-                        .w_full()
-                        .p(px(22.))
-                        .rounded(px(18.))
-                        .bg(p.surface)
-                        .border_1()
-                        .border_color(p.hairline)
-                        .justify_center()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(Icon::new(IconName::Sparkles).size(px(24.)).text_color(p.accent))
-                        .child(
-                            div()
-                                .text_size(px(15.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_primary)
-                                .child(format!("{} · Batch 5 接入", self.destination.title(&self.library))),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .text_color(p.text_secondary)
-                                .child("完整桌面 K 歌套件（pymss GPU 常驻服务、120Hz 音准画布、专业 KTV 耳返与实时升降调）将在第五批接入。"),
-                        ),
-                );
             }
         }
 
@@ -2726,7 +2789,9 @@ impl Render for LxPureApp {
             .text_color(p.text_primary)
             .font_family("Microsoft YaHei UI")
             .child(self.render_title_bar(p, cx))
-            .child(if self.full_player_open {
+            .child(if self.karaoke_room.open {
+                self.render_karaoke_room(p, cx)
+            } else if self.full_player_open {
                 h_flex()
                     .flex_1()
                     .w_full()

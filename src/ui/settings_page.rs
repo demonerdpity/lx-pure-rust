@@ -9,6 +9,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::core::karaoke_models::KaraokePymssModel;
+use crate::core::karaoke_server::KaraokeServerClient;
 use crate::core::models::AudioQuality;
 use crate::core::sync::{
     SyncState, merge_snapshot_into_library, pair_device, pull_cloud_snapshot,
@@ -456,6 +458,60 @@ impl LxPureApp {
             if !keep || is_done {
                 break;
             }
+        })
+        .detach();
+    }
+
+    // -----------------------------------------------------------------------
+    // Karaoke Server & GPU Settings Actions
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn save_karaoke_server_settings(&mut self, cx: &mut Context<Self>) {
+        let url = self.karaoke_url_input.read(cx).value().trim().to_string();
+        let token = self.karaoke_token_input.read(cx).value().trim().to_string();
+        self.karaoke_config.server_url = url;
+        self.karaoke_config.api_token = token;
+        self.karaoke_config.cloud_ai_explicit = !self.karaoke_config.use_local_ai_compute;
+        let _ = self.karaoke_store.save_config(&self.karaoke_config);
+        self.status_toast = Some("已保存 K 歌服务与算力配置".to_string());
+        cx.notify();
+    }
+
+    pub(crate) fn test_karaoke_server_health(&mut self, cx: &mut Context<Self>) {
+        let mut cfg = self.karaoke_config.clone();
+        cfg.server_url = self.karaoke_url_input.read(cx).value().trim().to_string();
+        cfg.api_token = self.karaoke_token_input.read(cx).value().trim().to_string();
+        if !cfg.is_configured() {
+            self.karaoke_health_text = Some("请先填写服务地址与访问密钥 Token".to_string());
+            cx.notify();
+            return;
+        }
+        self.karaoke_health_text = Some("正在测试 K 歌服务端连接…".to_string());
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { KaraokeServerClient::check_health(&cfg) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                match res {
+                    Ok(h) => {
+                        this.karaoke_health_text = Some(format!(
+                            "连接成功 · v{} · 模型 {} · 缓存 {} / {} · {} 条记录",
+                            h.version,
+                            h.model,
+                            format_bytes_mb(h.cache_used_bytes),
+                            format_bytes_mb(h.max_cache_bytes),
+                            h.record_count
+                        ));
+                    }
+                    Err(err) => {
+                        this.karaoke_health_text = Some(format!("连接失败：{err:#}"));
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -1398,7 +1454,259 @@ impl LxPureApp {
                     )
                     .into_any_element(),
             ))
-            // 8. About & GitHub Auto-Updater
+            // 8. Karaoke Service & Local GPU Acceleration
+            .child(Self::render_settings_group(
+                p,
+                "K 歌服务与本机 GPU 算力",
+                v_flex()
+                    .gap(px(12.))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_primary)
+                                            .child("pymss 显卡加速环境"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_tertiary)
+                                            .child(match self.pymss_status.as_ref() {
+                                                Some(st) if st.installed => format!(
+                                                    "已就绪 · {} · CUDA {} · 占用 {}",
+                                                    st.gpu_name
+                                                        .as_deref()
+                                                        .unwrap_or("已检测到本机环境"),
+                                                    if st.cuda_ready { "可用" } else { "CPU" },
+                                                    format_bytes_mb(st.disk_bytes)
+                                                ),
+                                                Some(st) => format!(
+                                                    "未安装（GPU：{} · 可复用原桌面版 pymss 环境）",
+                                                    st.gpu_name.as_deref().unwrap_or("未检测到")
+                                                ),
+                                                None => "正在探测本机 GPU 与 pymss 环境…".to_string(),
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("set-reprobe-pymss")
+                                    .cursor_pointer()
+                                    .px(px(10.))
+                                    .py(px(4.))
+                                    .rounded(px(99.))
+                                    .bg(p.surface_elevated)
+                                    .border_1()
+                                    .border_color(p.hairline)
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_secondary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_pymss_status_async(cx);
+                                    }))
+                                    .child("重新探测"),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .id("set-toggle-local-ai")
+                            .cursor_pointer()
+                            .items_center()
+                            .justify_between()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.karaoke_config.use_local_ai_compute =
+                                    !this.karaoke_config.use_local_ai_compute;
+                                this.karaoke_config.cloud_ai_explicit =
+                                    !this.karaoke_config.use_local_ai_compute;
+                                let _ = this.karaoke_store.save_config(&this.karaoke_config);
+                                cx.notify();
+                            }))
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_primary)
+                                            .child("优先使用本机电脑 AI (pymss GPU)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_tertiary)
+                                            .child("开启后伴奏分离优先调用本机 GPU 常驻进程，无需排队等待云端"),
+                                    ),
+                            )
+                            .child(Self::render_switch_pill(
+                                p,
+                                self.karaoke_config.use_local_ai_compute,
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(p.text_secondary)
+                                    .child("默认分离模型"),
+                            )
+                            .child(
+                                div()
+                                    .id("set-kmodel-hyper")
+                                    .cursor_pointer()
+                                    .px(px(10.))
+                                    .py(px(4.))
+                                    .rounded(px(99.))
+                                    .bg(if self.karaoke_config.resolved_pymss_model()
+                                        == KaraokePymssModel::BsRoformerHyperAceV2
+                                    {
+                                        p.accent
+                                    } else {
+                                        p.surface_elevated
+                                    })
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if self.karaoke_config.resolved_pymss_model()
+                                        == KaraokePymssModel::BsRoformerHyperAceV2
+                                    {
+                                        rgb(0x04141F).into()
+                                    } else {
+                                        p.text_secondary
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.karaoke_config.pymss_model =
+                                            "BS_ROFORMER_HYPERACE_V2".to_string();
+                                        let _ = this.karaoke_store.save_config(&this.karaoke_config);
+                                        cx.notify();
+                                    }))
+                                    .child(KaraokePymssModel::BsRoformerHyperAceV2.label()),
+                            )
+                            .child(
+                                div()
+                                    .id("set-kmodel-kara2")
+                                    .cursor_pointer()
+                                    .px(px(10.))
+                                    .py(px(4.))
+                                    .rounded(px(99.))
+                                    .bg(if self.karaoke_config.resolved_pymss_model()
+                                        == KaraokePymssModel::DualityKara2
+                                    {
+                                        p.accent
+                                    } else {
+                                        p.surface_elevated
+                                    })
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if self.karaoke_config.resolved_pymss_model()
+                                        == KaraokePymssModel::DualityKara2
+                                    {
+                                        rgb(0x04141F).into()
+                                    } else {
+                                        p.text_secondary
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.karaoke_config.pymss_model =
+                                            "DUALITY_KARA2".to_string();
+                                        let _ = this.karaoke_store.save_config(&this.karaoke_config);
+                                        cx.notify();
+                                    }))
+                                    .child(KaraokePymssModel::DualityKara2.label()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .id("set-toggle-auto-upload")
+                            .cursor_pointer()
+                            .items_center()
+                            .justify_between()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.karaoke_config.auto_upload_local_stems =
+                                    !this.karaoke_config.auto_upload_local_stems;
+                                let _ = this.karaoke_store.save_config(&this.karaoke_config);
+                                cx.notify();
+                            }))
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_primary)
+                                            .child("本机算完自动上传伴奏到云端缓存"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_tertiary)
+                                            .child("手机端开唱同一首歌时可直接秒开复用（需配置下方 K 歌服务端）"),
+                                    ),
+                            )
+                            .child(Self::render_switch_pill(
+                                p,
+                                self.karaoke_config.auto_upload_local_stems,
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap(px(8.))
+                            .child(div().flex_1().child(Input::new(&self.karaoke_url_input)))
+                            .child(div().w(px(170.)).child(Input::new(&self.karaoke_token_input)))
+                            .child(
+                                div()
+                                    .id("set-kserver-test")
+                                    .cursor_pointer()
+                                    .px(px(11.))
+                                    .py(px(7.))
+                                    .rounded(px(99.))
+                                    .bg(p.surface_elevated)
+                                    .border_1()
+                                    .border_color(p.hairline_strong)
+                                    .text_size(px(12.))
+                                    .text_color(p.text_primary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.test_karaoke_server_health(cx);
+                                    }))
+                                    .child("测试连接"),
+                            )
+                            .child(
+                                div()
+                                    .id("set-kserver-save")
+                                    .cursor_pointer()
+                                    .px(px(13.))
+                                    .py(px(7.))
+                                    .rounded(px(99.))
+                                    .bg(p.accent)
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x04141F))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_karaoke_server_settings(cx);
+                                    }))
+                                    .child("保存"),
+                            ),
+                    )
+                    .when_some(self.karaoke_health_text.as_ref(), |el, msg| {
+                        el.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(p.accent)
+                                .child(msg.clone()),
+                        )
+                    })
+                    .into_any_element(),
+            ))
+            // 9. About & GitHub Auto-Updater
             .child(Self::render_settings_group(
                 p,
                 "关于与软件更新",

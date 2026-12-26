@@ -1018,6 +1018,9 @@ impl LxPureApp {
             let track_for_fav = track.clone();
             let track_for_pl = track.clone();
             let track_for_dl = track.clone();
+            let track_for_k = track.clone();
+            let track_for_kpl = track.clone();
+            let in_kpl = self.is_in_karaoke_playlist(track);
             let tid_toggle = track.id.clone();
             let multi_mode = self.multi_select_mode;
             let alt_count = track.alternates.len();
@@ -1026,6 +1029,8 @@ impl LxPureApp {
             let dl_id = SharedString::from(format!("{prefix}-dl-{idx}-{}", track.id));
             let fav_id = SharedString::from(format!("{prefix}-fav-{idx}-{}", track.id));
             let add_id = SharedString::from(format!("{prefix}-add-{idx}-{}", track.id));
+            let k_id = SharedString::from(format!("{prefix}-k-{idx}-{}", track.id));
+            let kpl_id = SharedString::from(format!("{prefix}-kpl-{idx}-{}", track.id));
 
             rows = rows.child(
                 h_flex()
@@ -1228,6 +1233,38 @@ impl LxPureApp {
                                     .size(px(14.))
                                     .text_color(p.text_secondary),
                             ),
+                    )
+                    .child(
+                        div()
+                            .id(k_id)
+                            .cursor_pointer()
+                            .size(px(28.))
+                            .rounded(px(99.))
+                            .hover(move |s| s.bg(p.surface_elevated))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_karaoke_for_track(track_for_k.clone(), cx);
+                            }))
+                            .child(Icon::new(IconName::MicVocal).size(px(14.)).text_color(p.accent)),
+                    )
+                    .child(
+                        div()
+                            .id(kpl_id)
+                            .cursor_pointer()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(6.))
+                            .bg(if in_kpl { p.accent_soft } else { p.surface_elevated })
+                            .text_size(px(10.))
+                            .text_color(if in_kpl { p.accent } else { p.text_tertiary })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_karaoke_playlist_track(&track_for_kpl, cx);
+                            }))
+                            .child(if in_kpl { "已点K" } else { "+K单" }),
                     ),
             );
         }

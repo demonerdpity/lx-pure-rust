@@ -1,5 +1,8 @@
 pub mod catalog;
 pub mod downloads;
+pub mod karaoke_models;
+pub mod karaoke_prep;
+pub mod karaoke_server;
 pub mod local_music;
 pub mod lyrics;
 pub mod models;
