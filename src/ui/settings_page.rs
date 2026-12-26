@@ -21,7 +21,7 @@ use crate::core::updater::{
 };
 use crate::native::media::NativeMediaApi;
 use crate::native::win_host::{HotkeyAction, parse_chord};
-use crate::ui::shell::{Destination, LxPureApp};
+use crate::ui::shell::{ConfirmAction, Destination, LxPureApp};
 use crate::ui::theme::LxPalette;
 
 fn dir_size_bytes(dir: &Path) -> u64 {
@@ -99,10 +99,30 @@ impl LxPureApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let key_lower = event.keystroke.key.to_ascii_lowercase();
+        if self.recording_hotkey.is_none() {
+            if key_lower == "escape" {
+                let mut dismissed = false;
+                if self.confirm_dialog.take().is_some() {
+                    dismissed = true;
+                } else if self.playlist_picker_tracks.take().is_some() {
+                    dismissed = true;
+                } else if self.context_menu.take().is_some() {
+                    dismissed = true;
+                } else if self.multi_select_mode {
+                    self.multi_select_mode = false;
+                    self.selected_track_ids.clear();
+                    dismissed = true;
+                }
+                if dismissed {
+                    cx.notify();
+                }
+            }
+            return;
+        }
         let Some(action) = self.recording_hotkey else {
             return;
         };
-        let key_lower = event.keystroke.key.to_ascii_lowercase();
         if key_lower == "escape" {
             self.recording_hotkey = None;
             self.hotkey_error = None;
@@ -229,6 +249,8 @@ impl LxPureApp {
             }
         }
         self.cover_cache_map.clear();
+        self.cover_inflight.clear();
+        self.cover_failed.clear();
         self.refresh_storage_stats();
         if let Ok(api) = NativeMediaApi::global() {
             api.trim_working_set();
@@ -881,7 +903,9 @@ impl LxPureApp {
 
         let body = v_flex()
             .w_full()
-            .max_w(px(780.))
+            .max_w(px(920.))
+            .mx_auto()
+            .pb(px(32.))
             .gap(px(18.))
             // 1. Custom Source quick card
             .child(
@@ -1183,8 +1207,8 @@ impl LxPureApp {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.accent)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.hide_to_tray_low_memory(cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.hide_to_tray_low_memory(window, cx);
                                     }))
                                     .child("隐藏至托盘（低内存放歌）"),
                             )
@@ -1250,7 +1274,13 @@ impl LxPureApp {
                                     .text_size(px(11.5))
                                     .text_color(p.text_secondary)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.clear_all_hotkeys(cx);
+                                        this.request_confirm(
+                                            "恢复默认快捷键",
+                                            "确定清空所有已录制的自定义全局快捷键吗？",
+                                            "确认清空",
+                                            ConfirmAction::ResetHotkeys,
+                                            cx,
+                                        );
                                     }))
                                     .child("恢复默认（全部清空）"),
                             ),
@@ -1326,7 +1356,13 @@ impl LxPureApp {
                                     .text_size(px(12.))
                                     .text_color(p.text_primary)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.clear_app_caches(cx);
+                                        this.request_confirm(
+                                            "清理缓存",
+                                            "确定清理所有在线试听临时缓存与封面缩略图吗？不会影响已离线下载的歌曲。",
+                                            "确认清理",
+                                            ConfirmAction::ClearCaches,
+                                            cx,
+                                        );
                                     }))
                                     .child(format!(
                                         "{} · 清理",
@@ -1434,7 +1470,13 @@ impl LxPureApp {
                                         .text_size(px(12.))
                                         .text_color(p.danger)
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.disconnect_lx_sync(cx);
+                                            this.request_confirm(
+                                                "断开洛雪同步",
+                                                "确定断开当前设备的洛雪同步并清除本机加密凭据吗？本地歌单数据会保留。",
+                                                "确认断开",
+                                                ConfirmAction::DisconnectSync,
+                                                cx,
+                                            );
                                         }))
                                         .child("断开配对"),
                                 ),
@@ -1735,7 +1777,15 @@ impl LxPureApp {
                                         div()
                                             .text_size(px(11.5))
                                             .text_color(p.text_tertiary)
-                                            .child("原生 Rust + GPUI 重构版 · 复用 lxaudio / lxmedia / lxsandbox 原生引擎"),
+                                            .child(format!(
+                                                "输出设备：{} · 原生音频引擎{}",
+                                                self.diagnostics.default_output,
+                                                if self.diagnostics.audio_caps.is_some() {
+                                                    "就绪"
+                                                } else {
+                                                    "未加载"
+                                                }
+                                            )),
                                     ),
                             )
                             .child(
@@ -1771,7 +1821,13 @@ impl LxPureApp {
             .min_h_0()
             .w_full()
             .overflow_y_scroll()
-            .child(body)
+            .child(
+                v_flex()
+                    .w_full()
+                    .items_center()
+                    .px(px(12.))
+                    .child(body),
+            )
             .into_any_element()
     }
 }

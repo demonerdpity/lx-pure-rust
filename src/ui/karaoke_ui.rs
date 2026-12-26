@@ -32,7 +32,7 @@ use crate::native::karaoke::{
 };
 use crate::native::media::NativeMediaApi;
 use crate::ui::player_full::render_cover_art;
-use crate::ui::shell::LxPureApp;
+use crate::ui::shell::{ConfirmAction, LxPureApp};
 use crate::ui::theme::LxPalette;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1258,8 +1258,19 @@ impl LxPureApp {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.remove_from_karaoke_playlist(&key_remove, cx);
+                            .on_click(cx.listener({
+                                let title_rm = item.title.clone();
+                                move |this, _, _, cx| {
+                                    this.request_confirm(
+                                        "移出 K 歌歌单",
+                                        format!("确定将「{title_rm}」从卡拉 OK 歌单移出吗？"),
+                                        "确认移出",
+                                        ConfirmAction::RemoveKaraokeItem {
+                                            song_key: key_remove.clone(),
+                                        },
+                                        cx,
+                                    );
+                                }
                             }))
                             .child(Icon::new(IconName::X).size(px(13.)).text_color(p.text_tertiary)),
                     ),
@@ -1705,13 +1716,15 @@ impl LxPureApp {
                             .items_center()
                             .justify_center()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let _ = this.karaoke_store.delete_record(&rid_del);
-                                if let Some(t) = this.karaoke_room.track.as_ref() {
-                                    let sk = karaoke_song_key(&t.title, &t.artist);
-                                    this.karaoke_room.song_records =
-                                        this.karaoke_store.list_records(Some(&sk));
-                                }
-                                cx.notify();
+                                this.request_confirm(
+                                    "删除录唱记录",
+                                    "确定永久删除这条录唱作品记录吗？此操作无法撤销。",
+                                    "确认删除",
+                                    ConfirmAction::DeleteKaraokeRecord {
+                                        record_id: rid_del.clone(),
+                                    },
+                                    cx,
+                                );
                             }))
                             .child(Icon::new(IconName::X).size(px(12.)).text_color(rgba(0xFFFFFF99))),
                     ),

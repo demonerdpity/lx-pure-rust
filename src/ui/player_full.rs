@@ -1,9 +1,10 @@
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage, div, img, linear_color_stop,
-    linear_gradient, prelude::FluentBuilder as _, px, rgb, rgba,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, WindowControlArea, div,
+    img, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, rgb, rgba,
+    transparent_black,
 };
-use gpui_component::{Icon, h_flex, slider::Slider, v_flex};
+use gpui_component::{Icon, TitleBar, h_flex, slider::Slider, v_flex};
 use gpui_kit_assets::IconName;
 use std::path::PathBuf;
 
@@ -28,7 +29,7 @@ pub fn render_cover_art(cover_path: Option<&str>, size_px: f32, radius_px: f32) 
                 .overflow_hidden()
                 .flex_shrink_0()
                 .border_1()
-                .border_color(rgba(0xFFFFFF22))
+                .border_color(rgba(0xFFFFFF1F))
                 .child(img(pb).size(px(size_px)).object_fit(ObjectFit::Cover))
                 .into_any_element();
         }
@@ -39,23 +40,78 @@ pub fn render_cover_art(cover_path: Option<&str>, size_px: f32, radius_px: f32) 
         .flex_shrink_0()
         .bg(linear_gradient(
             135.,
-            linear_color_stop(rgba(0x38BDF848), 0.),
-            linear_color_stop(rgba(0x6366F150), 1.),
+            linear_color_stop(rgba(0x38BDF840), 0.),
+            linear_color_stop(rgba(0x6366F14A), 1.),
         ))
         .border_1()
-        .border_color(rgba(0xFFFFFF24))
+        .border_color(rgba(0xFFFFFF1E))
         .flex()
         .items_center()
         .justify_center()
         .child(
             Icon::new(IconName::Music2)
-                .size(px((size_px * 0.40).clamp(16., 64.)))
-                .text_color(rgba(0xE0F2FECC)),
+                .size(px((size_px * 0.38).clamp(15., 60.)))
+                .text_color(rgba(0xE0F2FEBB)),
         )
         .into_any_element()
 }
 
-pub fn render_full_player(app: &LxPureApp, cx: &mut Context<LxPureApp>) -> impl IntoElement {
+pub fn render_overlay_window_controls(window: &Window) -> impl IntoElement {
+    let is_max = window.is_maximized();
+    h_flex()
+        .items_center()
+        .flex_shrink_0()
+        .h_full()
+        .child(
+            div()
+                .id("overlay-win-min")
+                .w(px(38.))
+                .h_full()
+                .window_control_area(WindowControlArea::Min)
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(0xFFFFFF1C)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(Icon::new(IconName::Minus).size(px(13.)).text_color(rgba(0xFFFFFFCC))),
+        )
+        .child(
+            div()
+                .id("overlay-win-max")
+                .w(px(38.))
+                .h_full()
+                .window_control_area(WindowControlArea::Max)
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(0xFFFFFF1C)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    Icon::new(if is_max { IconName::Copy } else { IconName::Square })
+                        .size(px(11.5))
+                        .text_color(rgba(0xFFFFFFCC)),
+                ),
+        )
+        .child(
+            div()
+                .id("overlay-win-close")
+                .w(px(40.))
+                .h_full()
+                .window_control_area(WindowControlArea::Close)
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(0xE11D48)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(Icon::new(IconName::X).size(px(13.5)).text_color(rgba(0xFFFFFFE6))),
+        )
+}
+
+pub fn render_full_player(
+    app: &LxPureApp,
+    window: &Window,
+    cx: &mut Context<LxPureApp>,
+) -> impl IntoElement {
     let snap = app.snapshot();
     let track = snap.current_track.as_ref();
     let ambient = app.ambient_colors();
@@ -76,7 +132,15 @@ pub fn render_full_player(app: &LxPureApp, cx: &mut Context<LxPureApp>) -> impl 
         })
         .unwrap_or_else(|| "请从本地音乐或歌单选择曲目".to_string());
     let badge_text = track.and_then(|t| t.format_badge.clone());
-    let cover = track.and_then(|t| t.cover_path.as_deref());
+    let cover = track.and_then(|t| app.resolved_cover_for(t));
+    let track_for_playlist = track.cloned();
+
+    let vp_w = f32::from(window.viewport_size().width);
+    let compact = vp_w < 1040.0;
+    let stage_px = if compact { 28. } else { 56. };
+    let stage_gap = if compact { 28. } else { 56. };
+    let left_col_w = if compact { 290. } else { 360. };
+    let cover_sz = if compact { 230. } else { 300. };
 
     let primary_bg = if app.fluid_ambient_bg() {
         rgb(ambient.primary_rgb)
@@ -90,7 +154,9 @@ pub fn render_full_player(app: &LxPureApp, cx: &mut Context<LxPureApp>) -> impl 
     };
 
     v_flex()
+        .flex_1()
         .size_full()
+        .min_w_0()
         .bg(linear_gradient(
             145.,
             linear_color_stop(primary_bg, 0.),
@@ -98,63 +164,86 @@ pub fn render_full_player(app: &LxPureApp, cx: &mut Context<LxPureApp>) -> impl 
         ))
         .text_color(rgb(0xF8FAFC))
         .child(
-            // Top bar inside full-screen player
-            h_flex()
-                .w_full()
-                .h(px(56.))
-                .px(px(28.))
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .id("full-player-collapse")
-                        .cursor_pointer()
-                        .px(px(12.))
-                        .py(px(7.))
-                        .rounded(px(99.))
-                        .bg(rgba(0xFFFFFF14))
-                        .border_1()
-                        .border_color(rgba(0xFFFFFF22))
-                        .hover(|s| s.bg(rgba(0xFFFFFF24)))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.set_full_player(false, cx);
-                        }))
-                        .child(Icon::new(IconName::ChevronDown).size(px(15.)).text_color(rgb(0xF8FAFC)))
-                        .child(div().text_size(px(12.5)).child("收起播放器")),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgba(0xFFFFFF99))
-                        .child(if snap.is_playing { "正在播放" } else { "已暂停" }),
-                )
+            // Seamless transparent TitleBar integrated into full-screen ambient canvas
+            TitleBar::new()
+                .window_controls(false)
+                .bg(transparent_black())
+                .border_0()
+                .h(px(46.))
+                .pl(px(20.))
+                .pr(px(0.))
                 .child(
                     h_flex()
+                        .w_full()
+                        .h_full()
                         .items_center()
-                        .gap(px(8.))
+                        .justify_between()
+                        .gap(px(12.))
                         .child(
                             div()
-                                .id("full-player-queue-btn")
+                                .id("full-player-collapse")
                                 .cursor_pointer()
-                                .px(px(11.))
+                                .px(px(12.))
                                 .py(px(6.))
                                 .rounded(px(99.))
-                                .bg(rgba(0xFFFFFF14))
+                                .bg(rgba(0xFFFFFF16))
                                 .border_1()
-                                .border_color(rgba(0xFFFFFF20))
-                                .hover(|s| s.bg(rgba(0xFFFFFF24)))
+                                .border_color(rgba(0xFFFFFF24))
+                                .hover(|s| s.bg(rgba(0xFFFFFF28)))
                                 .flex()
                                 .items_center()
-                                .gap(px(5.))
+                                .gap(px(6.))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_queue_drawer(cx);
+                                    this.set_full_player(false, cx);
                                 }))
-                                .child(Icon::new(IconName::ListMusic).size(px(14.)).text_color(rgb(0xF8FAFC)))
-                                .child(div().text_size(px(12.)).child(format!("队列 ({})", snap.queue_len))),
+                                .child(
+                                    Icon::new(IconName::ChevronDown)
+                                        .size(px(14.))
+                                        .text_color(rgb(0xF8FAFC)),
+                                )
+                                .child(div().text_size(px(12.)).child("收起播放器")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgba(0xFFFFFF88))
+                                .child(if snap.is_playing { "正在播放" } else { "已暂停" }),
+                        )
+                        .child(
+                            h_flex()
+                                .h_full()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .id("full-player-queue-btn")
+                                        .cursor_pointer()
+                                        .px(px(11.))
+                                        .py(px(5.))
+                                        .rounded(px(99.))
+                                        .bg(rgba(0xFFFFFF16))
+                                        .border_1()
+                                        .border_color(rgba(0xFFFFFF22))
+                                        .hover(|s| s.bg(rgba(0xFFFFFF28)))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_queue_drawer(cx);
+                                        }))
+                                        .child(
+                                            Icon::new(IconName::ListMusic)
+                                                .size(px(13.5))
+                                                .text_color(rgb(0xF8FAFC)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .child(format!("队列 ({})", snap.queue_len)),
+                                        ),
+                                )
+                                .child(render_overlay_window_controls(window)),
                         ),
                 ),
         )
@@ -164,19 +253,25 @@ pub fn render_full_player(app: &LxPureApp, cx: &mut Context<LxPureApp>) -> impl 
                 .flex_1()
                 .w_full()
                 .min_h_0()
-                .px(px(56.))
-                .pb(px(36.))
+                .min_w_0()
+                .px(px(stage_px))
+                .pb(px(32.))
                 .pt(px(12.))
-                .gap(px(56.))
+                .gap(px(stage_gap))
                 .items_center()
                 .child(
                     // Left column: Album art + metadata + full transport
                     v_flex()
-                        .w(px(360.))
+                        .w(px(left_col_w))
                         .flex_shrink_0()
                         .items_center()
-                        .gap(px(20.))
-                        .child(render_cover_art(cover, 300., 22.))
+                        .gap(px(18.))
+                        .child(
+                            div()
+                                .rounded(px(22.))
+                                .shadow_lg()
+                                .child(render_cover_art(cover.as_deref(), cover_sz, 22.)),
+                        )
                         .child(
                             h_flex()
                                 .w_full()
@@ -186,25 +281,36 @@ pub fn render_full_player(app: &LxPureApp, cx: &mut Context<LxPureApp>) -> impl 
                                 .child(
                                     v_flex()
                                         .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
                                         .gap(px(4.))
                                         .child(
                                             div()
-                                                .text_size(px(22.))
+                                                .w_full()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .truncate()
+                                                .text_size(px(20.))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(rgb(0xFFFFFF))
                                                 .child(title_text),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(13.5))
+                                                .w_full()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .truncate()
+                                                .text_size(px(13.))
                                                 .text_color(rgba(0xFFFFFFA6))
                                                 .child(subtitle_text),
                                         ),
                                 )
                                 .child(
                                     h_flex()
+                                        .flex_shrink_0()
                                         .items_center()
-                                        .gap(px(8.))
+                                        .gap(px(6.))
                                         .when_some(badge_text, |el, badge| {
                                             el.child(
                                                 div()
@@ -220,6 +326,31 @@ pub fn render_full_player(app: &LxPureApp, cx: &mut Context<LxPureApp>) -> impl 
                                                     .child(badge),
                                             )
                                         })
+                                        .when_some(track_for_playlist, |el, t| {
+                                            el.child(
+                                                div()
+                                                    .id("full-player-add-pl")
+                                                    .cursor_pointer()
+                                                    .size(px(34.))
+                                                    .rounded(px(99.))
+                                                    .bg(rgba(0xFFFFFF12))
+                                                    .hover(|s| s.bg(rgba(0xFFFFFF24)))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.open_playlist_picker(
+                                                            vec![t.clone()],
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(
+                                                        Icon::new(IconName::ListPlus)
+                                                            .size(px(16.))
+                                                            .text_color(rgba(0xFFFFFFCC)),
+                                                    ),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .id("full-player-fav")
@@ -227,7 +358,7 @@ pub fn render_full_player(app: &LxPureApp, cx: &mut Context<LxPureApp>) -> impl 
                                                 .size(px(34.))
                                                 .rounded(px(99.))
                                                 .bg(rgba(0xFFFFFF12))
-                                                .hover(|s| s.bg(rgba(0xFFFFFF22)))
+                                                .hover(|s| s.bg(rgba(0xFFFFFF24)))
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
@@ -236,11 +367,11 @@ pub fn render_full_player(app: &LxPureApp, cx: &mut Context<LxPureApp>) -> impl 
                                                 }))
                                                 .child(
                                                     Icon::new(IconName::Heart)
-                                                        .size(px(17.))
+                                                        .size(px(16.5))
                                                         .text_color(if is_fav {
                                                             rgb(0xFB7185)
                                                         } else {
-                                                            rgba(0xFFFFFF99)
+                                                            rgba(0xFFFFFFAA)
                                                         }),
                                                 ),
                                         ),
@@ -268,7 +399,7 @@ pub fn render_full_player(app: &LxPureApp, cx: &mut Context<LxPureApp>) -> impl 
                                 .w_full()
                                 .items_center()
                                 .justify_center()
-                                .gap(px(22.))
+                                .gap(px(20.))
                                 .child(
                                     div()
                                         .id("full-mode")
@@ -301,7 +432,11 @@ pub fn render_full_player(app: &LxPureApp, cx: &mut Context<LxPureApp>) -> impl 
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.play_prev(window, cx);
                                         }))
-                                        .child(Icon::new(IconName::SkipBack).size(px(21.)).text_color(rgb(0xFFFFFF))),
+                                        .child(
+                                            Icon::new(IconName::SkipBack)
+                                                .size(px(21.))
+                                                .text_color(rgb(0xFFFFFF)),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -340,7 +475,11 @@ pub fn render_full_player(app: &LxPureApp, cx: &mut Context<LxPureApp>) -> impl 
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.play_next(window, cx);
                                         }))
-                                        .child(Icon::new(IconName::SkipForward).size(px(21.)).text_color(rgb(0xFFFFFF))),
+                                        .child(
+                                            Icon::new(IconName::SkipForward)
+                                                .size(px(21.))
+                                                .text_color(rgb(0xFFFFFF)),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -370,10 +509,14 @@ pub fn render_full_player(app: &LxPureApp, cx: &mut Context<LxPureApp>) -> impl 
                             // Volume slider row
                             h_flex()
                                 .w_full()
-                                .px(px(12.))
+                                .px(px(10.))
                                 .items_center()
                                 .gap(px(10.))
-                                .child(Icon::new(IconName::Volume2).size(px(14.)).text_color(rgba(0xFFFFFF88)))
+                                .child(
+                                    Icon::new(IconName::Volume2)
+                                        .size(px(14.))
+                                        .text_color(rgba(0xFFFFFF88)),
+                                )
                                 .child(div().flex_1().child(Slider::new(app.volume_slider())))
                                 .child(
                                     div()
@@ -407,6 +550,8 @@ fn render_lyrics_pane(
     if lines.is_empty() {
         return v_flex()
             .flex_1()
+            .min_w_0()
+            .overflow_hidden()
             .h_full()
             .items_center()
             .justify_center()
@@ -435,6 +580,8 @@ fn render_lyrics_pane(
 
     let mut col = v_flex()
         .flex_1()
+        .min_w_0()
+        .overflow_hidden()
         .h_full()
         .justify_center()
         .gap(px(18.))

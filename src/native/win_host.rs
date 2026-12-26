@@ -24,7 +24,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
     DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, GetWindowThreadProcessId, HCURSOR, HICON, HMENU, IDI_APPLICATION,
-    IMAGE_ICON, LR_LOADFROMFILE, LoadIconW, LoadImageW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
+    IMAGE_ICON, IsIconic, LR_LOADFROMFILE, LoadIconW, LoadImageW, MF_SEPARATOR, MF_STRING, MSG,
+    PostMessageW,
     PostQuitMessage, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, SetWindowLongPtrW,
     ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
     WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
@@ -875,6 +876,10 @@ pub fn find_window_by_title(title: &str) -> Option<isize> {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
     (pid == std::process::id()).then_some(hwnd as isize)
+}
+
+pub fn is_window_minimized(hwnd: isize) -> bool {
+    hwnd != 0 && unsafe { IsIconic(hwnd as HWND) != 0 }
 }
 
 pub fn hide_window(hwnd: isize) {

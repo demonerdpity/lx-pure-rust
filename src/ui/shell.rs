@@ -1,7 +1,9 @@
 use gpui::{
-    AnyElement, AppContext, Context, Entity, FocusHandle, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Subscription,
-    Styled, Window, div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, rgb,
+    AnyElement, App, AppContext, Context, Entity, FocusHandle, FontWeight, ImageCache,
+    ImageCacheError, ImageCacheItem, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    ParentElement, Render, RenderImage, Resource, SharedString, StatefulInteractiveElement,
+    Subscription, Styled, UniformListScrollHandle, Window, div, image_cache, linear_color_stop,
+    linear_gradient, prelude::FluentBuilder as _, px, rgb, rgba, uniform_list,
 };
 use gpui_component::{
     Icon, Theme, ThemeMode, TitleBar, h_flex,
@@ -11,9 +13,11 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::Receiver;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::core::catalog::{ensure_cached_cover, fetch_lyrics};
 use crate::core::downloads::{DownloadRecord, DownloadStore, DownloadTaskState, stage_stream_file};
@@ -35,12 +39,120 @@ use crate::native::karaoke::NativeKaraokeApi;
 use crate::native::media::{NativeMediaApi, SmtcStatus};
 use crate::native::win_host::{
     HotkeyAction, HotkeyBindings, HotkeyStore, MediaMetaUpdate, SystemCommand, WinSystemHost,
-    find_window_by_title, hide_window, restore_window,
+    find_window_by_title, hide_window, is_window_minimized, restore_window,
 };
 use crate::ui::karaoke_ui::KaraokeRoomState;
 use crate::ui::online_pages::SearchScope;
 use crate::ui::player_full::{play_mode_icon, render_cover_art, render_full_player};
 use crate::ui::theme::LxPalette;
+
+const MAX_GPU_CACHED_IMAGES: usize = 72;
+
+/// Bounded LRU GPU image cache so scrolling large playlists never leaks RAM/VRAM.
+pub struct BoundedImageCache {
+    entries: HashMap<u64, (ImageCacheItem, u64)>,
+    clock: u64,
+}
+
+impl BoundedImageCache {
+    pub fn new(cx: &mut App) -> Entity<Self> {
+        let entity = cx.new(|_| Self {
+            entries: HashMap::new(),
+            clock: 0,
+        });
+        cx.observe_release(&entity, |cache, cx| {
+            for (_, (item, _)) in std::mem::take(&mut cache.entries) {
+                if let Some(Ok(image)) = item.get() {
+                    cx.drop_image(image, None);
+                }
+            }
+        })
+        .detach();
+        entity
+    }
+
+    pub fn clear(&mut self, window: &mut Window, cx: &mut App) {
+        for (_, (item, _)) in std::mem::take(&mut self.entries) {
+            if let Some(Ok(image)) = item.get() {
+                cx.drop_image(image, Some(window));
+            }
+        }
+    }
+
+    fn resource_hash(resource: &Resource) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        resource.hash(&mut hasher);
+        hasher.finish()
+    }
+}
+
+impl ImageCache for BoundedImageCache {
+    fn load(
+        &mut self,
+        resource: &Resource,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+        self.clock = self.clock.wrapping_add(1);
+        let key = Self::resource_hash(resource);
+        if let Some((item, stamp)) = self.entries.get_mut(&key) {
+            *stamp = self.clock;
+            return item.use_image(window);
+        }
+        while self.entries.len() >= MAX_GPU_CACHED_IMAGES {
+            let oldest_key = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, stamp))| *stamp)
+                .map(|(k, _)| *k);
+            let Some(victim_key) = oldest_key else {
+                break;
+            };
+            if let Some((victim, _)) = self.entries.remove(&victim_key) {
+                if let Some(Ok(image)) = victim.get() {
+                    cx.drop_image(image, Some(window));
+                }
+            }
+        }
+        let item = ImageCacheItem::new(resource, cx);
+        let result = item.use_image(window);
+        self.entries.insert(key, (item, self.clock));
+        result
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ConfirmAction {
+    DeletePlaylist { id: String, name: String },
+    RemovePlaylistTracks { playlist_id: String, track_ids: Vec<String> },
+    RemoveLocalFolder { folder: String },
+    DeleteDownloads { track_ids: Vec<String> },
+    DeleteSource { id: String, name: String },
+    ClearCaches,
+    ResetHotkeys,
+    DisconnectSync,
+    RemoveKaraokeItem { song_key: String },
+    DeleteKaraokeRecord { record_id: String },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ConfirmDialog {
+    pub title: String,
+    pub message: String,
+    pub confirm_label: String,
+    pub action: ConfirmAction,
+}
+
+#[derive(Clone)]
+pub(crate) struct TrackContextMenu {
+    pub x: f32,
+    pub y: f32,
+    pub track: Track,
+    pub list: Arc<Vec<Track>>,
+    pub index: usize,
+    pub playlist_id: Option<String>,
+    pub is_download_item: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Destination {
@@ -96,6 +208,7 @@ impl Destination {
     }
 }
 
+#[allow(dead_code)]
 pub struct NativeDiagnostics {
     pub audio_caps: Option<AudioCapabilities>,
     pub default_output: String,
@@ -162,9 +275,12 @@ pub struct LxPureApp {
     full_player_open: bool,
     queue_drawer_open: bool,
     creating_playlist: bool,
-    pub(crate) adding_track_to_playlist: Option<Track>,
+    pub(crate) playlist_picker_tracks: Option<Vec<Track>>,
+    pub(crate) confirm_dialog: Option<ConfirmDialog>,
+    pub(crate) context_menu: Option<TrackContextMenu>,
     scanning_local: bool,
     pub(crate) status_toast: Option<String>,
+    toast_shown_at: Option<Instant>,
     saved_volume_before_mute: f32,
 
     // Batch 3 UI state
@@ -180,9 +296,17 @@ pub struct LxPureApp {
     pub(crate) source_importing: bool,
     pub(crate) source_busy_id: Option<String>,
     pub(crate) cover_cache_map: HashMap<String, String>,
+    pub(crate) cover_inflight: HashSet<String>,
+    pub(crate) cover_failed: HashSet<String>,
+    pub(crate) cover_image_cache: Entity<BoundedImageCache>,
+    pub(crate) track_list_scroll: UniformListScrollHandle,
+    pub(crate) online_list_scroll: UniformListScrollHandle,
+    pub(crate) download_list_scroll: UniformListScrollHandle,
+    pub(crate) queue_list_scroll: UniformListScrollHandle,
 
     filter_input: Entity<InputState>,
     new_playlist_input: Entity<InputState>,
+    picker_new_playlist_input: Entity<InputState>,
     pub(crate) source_url_input: Entity<InputState>,
     pub(crate) search_input: Entity<InputState>,
     pub(crate) share_url_input: Entity<InputState>,
@@ -215,6 +339,9 @@ pub struct LxPureApp {
     pub(crate) storage_cache_bytes: u64,
     pub(crate) allow_quit: bool,
     window_hidden: bool,
+    window_minimized: bool,
+    cached_hwnd: Option<isize>,
+    last_ui_pos_bucket: u64,
     last_smtc_key: String,
 
     // Batch 5 Desktop Karaoke suite state
@@ -226,7 +353,7 @@ pub struct LxPureApp {
     pub(crate) pymss_status: Option<PymssAddonStatus>,
     pub(crate) karaoke_health_text: Option<String>,
 
-    diagnostics: NativeDiagnostics,
+    pub(crate) diagnostics: NativeDiagnostics,
 }
 
 impl LxPureApp {
@@ -278,6 +405,10 @@ impl LxPureApp {
 
         let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("筛选曲名、歌手或专辑…"));
         let new_playlist_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入歌单名称，回车创建"));
+        let picker_new_playlist_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("新建歌单名称，回车并直接加入…"));
+        let cover_image_cache = BoundedImageCache::new(cx);
+        let cached_hwnd = find_window_by_title("轻雪音乐");
         let source_url_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("粘贴 LX 自定义音源 .js 链接（支持 GitHub）…")
         });
@@ -334,6 +465,15 @@ impl LxPureApp {
             |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.confirm_create_playlist(window, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &picker_new_playlist_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.create_playlist_and_add_picker_tracks(window, cx);
                 }
             },
         ));
@@ -397,13 +537,13 @@ impl LxPureApp {
 
         // Intercept window close button to hide to system tray & trim memory when enabled
         let weak_close = cx.weak_entity();
-        window.on_window_should_close(cx, move |_window, cx| {
+        window.on_window_should_close(cx, move |window, cx| {
             let Some(entity) = weak_close.upgrade() else {
                 return true;
             };
             entity.update(cx, |this, cx| {
                 if !this.allow_quit && this.library.close_to_tray && this.win_host.is_some() {
-                    this.hide_to_tray_low_memory(cx);
+                    this.hide_to_tray_low_memory(window, cx);
                     false
                 } else {
                     this.win_host = None;
@@ -466,9 +606,12 @@ impl LxPureApp {
             full_player_open: false,
             queue_drawer_open: false,
             creating_playlist: false,
-            adding_track_to_playlist: None,
+            playlist_picker_tracks: None,
+            confirm_dialog: None,
+            context_menu: None,
             scanning_local: false,
             status_toast: None,
+            toast_shown_at: None,
             saved_volume_before_mute: 0.80,
             search_scope: SearchScope::All,
             search_results: Vec::new(),
@@ -482,8 +625,16 @@ impl LxPureApp {
             source_importing: false,
             source_busy_id: None,
             cover_cache_map: HashMap::new(),
+            cover_inflight: HashSet::new(),
+            cover_failed: HashSet::new(),
+            cover_image_cache,
+            track_list_scroll: UniformListScrollHandle::new(),
+            online_list_scroll: UniformListScrollHandle::new(),
+            download_list_scroll: UniformListScrollHandle::new(),
+            queue_list_scroll: UniformListScrollHandle::new(),
             filter_input,
             new_playlist_input,
+            picker_new_playlist_input,
             source_url_input,
             search_input,
             share_url_input,
@@ -514,6 +665,9 @@ impl LxPureApp {
             storage_cache_bytes: 0,
             allow_quit: false,
             window_hidden: false,
+            window_minimized: false,
+            cached_hwnd,
+            last_ui_pos_bucket: u64::MAX,
             last_smtc_key: String::new(),
             karaoke_store,
             karaoke_config,
@@ -568,19 +722,241 @@ impl LxPureApp {
         self.library.show_translation_lyrics
     }
 
-    pub(crate) fn hide_to_tray_low_memory(&mut self, cx: &mut Context<Self>) {
-        if let Some(hwnd) = find_window_by_title("轻雪音乐") {
+    pub(crate) fn show_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.status_toast = Some(msg.into());
+        self.toast_shown_at = Some(Instant::now());
+        cx.notify();
+    }
+
+    pub(crate) fn open_playlist_picker(&mut self, tracks: Vec<Track>, cx: &mut Context<Self>) {
+        if tracks.is_empty() {
+            return;
+        }
+        self.context_menu = None;
+        self.playlist_picker_tracks = Some(tracks);
+        cx.notify();
+    }
+
+    pub(crate) fn request_confirm(
+        &mut self,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        confirm_label: impl Into<String>,
+        action: ConfirmAction,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        self.confirm_dialog = Some(ConfirmDialog {
+            title: title.into(),
+            message: message.into(),
+            confirm_label: confirm_label.into(),
+            action,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn execute_confirm_action(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.confirm_dialog.take() else {
+            return;
+        };
+        match dialog.action {
+            ConfirmAction::DeletePlaylist { id, name } => {
+                self.library.delete_playlist(&id);
+                self.save_library();
+                if self.destination == Destination::Playlist(id) {
+                    self.destination = Destination::Library;
+                }
+                self.multi_select_mode = false;
+                self.selected_track_ids.clear();
+                self.show_toast(format!("已删除歌单「{name}」"), cx);
+            }
+            ConfirmAction::RemovePlaylistTracks {
+                playlist_id,
+                track_ids,
+            } => {
+                let count = track_ids.len();
+                for tid in &track_ids {
+                    self.library.remove_track_from_playlist(&playlist_id, tid);
+                    self.selected_track_ids.remove(tid);
+                }
+                self.save_library();
+                if self.selected_track_ids.is_empty() {
+                    self.multi_select_mode = false;
+                }
+                self.show_toast(
+                    if count == 1 {
+                        "已从歌单移除曲目".to_string()
+                    } else {
+                        format!("已从歌单移除 {count} 首曲目")
+                    },
+                    cx,
+                );
+            }
+            ConfirmAction::RemoveLocalFolder { folder } => {
+                self.remove_local_folder(&folder, cx);
+            }
+            ConfirmAction::DeleteDownloads { track_ids } => {
+                let count = track_ids.len();
+                for tid in &track_ids {
+                    self.remove_download_by_id_silent(tid);
+                    self.selected_track_ids.remove(tid);
+                }
+                self.save_downloads();
+                if self.selected_track_ids.is_empty() {
+                    self.multi_select_mode = false;
+                }
+                self.refresh_storage_stats();
+                self.show_toast(format!("已删除 {count} 个离线音频文件"), cx);
+            }
+            ConfirmAction::DeleteSource { id, name } => {
+                self.sources.retain(|s| s.id != id);
+                self.save_sources();
+                self.show_toast(format!("已删除音源「{name}」"), cx);
+            }
+            ConfirmAction::ClearCaches => {
+                self.clear_app_caches(cx);
+            }
+            ConfirmAction::ResetHotkeys => {
+                self.clear_all_hotkeys(cx);
+            }
+            ConfirmAction::DisconnectSync => {
+                self.disconnect_lx_sync(cx);
+            }
+            ConfirmAction::RemoveKaraokeItem { song_key } => {
+                self.remove_from_karaoke_playlist(&song_key, cx);
+            }
+            ConfirmAction::DeleteKaraokeRecord { record_id } => {
+                let _ = self.karaoke_store.delete_record(&record_id);
+                if let Some(t) = self.karaoke_room.track.as_ref() {
+                    let sk = crate::core::karaoke_models::karaoke_song_key(&t.title, &t.artist);
+                    self.karaoke_room.song_records =
+                        self.karaoke_store.list_records(Some(&sk));
+                }
+                self.show_toast("已删除录唱记录", cx);
+            }
+        }
+    }
+
+    pub(crate) fn create_playlist_and_add_picker_tracks(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self
+            .picker_new_playlist_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            return;
+        }
+        let pl_id = self.library.create_playlist(&name);
+        let mut added = 0usize;
+        if let Some(tracks) = self.playlist_picker_tracks.take() {
+            for t in &tracks {
+                if self.library.add_track_to_playlist(&pl_id, t) {
+                    added += 1;
+                }
+            }
+        }
+        self.save_library();
+        self.picker_new_playlist_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.multi_select_mode = false;
+        self.selected_track_ids.clear();
+        self.show_toast(format!("已创建歌单「{name}」并加入 {added} 首曲目"), cx);
+    }
+
+    pub(crate) fn add_picker_tracks_to_playlist(
+        &mut self,
+        pl_id: &str,
+        pl_name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tracks) = self.playlist_picker_tracks.take() else {
+            return;
+        };
+        let total = tracks.len();
+        let mut added = 0usize;
+        for t in &tracks {
+            if self.library.add_track_to_playlist(pl_id, t) {
+                added += 1;
+            }
+        }
+        self.save_library();
+        self.multi_select_mode = false;
+        self.selected_track_ids.clear();
+        let msg = if added == 0 {
+            format!("歌单「{pl_name}」中已有选中的曲目")
+        } else if total == 1 {
+            format!("已加入歌单「{pl_name}」")
+        } else {
+            format!("已加入 {added} 首曲目到歌单「{pl_name}」")
+        };
+        self.show_toast(msg, cx);
+    }
+
+    pub(crate) fn open_track_context_menu(
+        &mut self,
+        event: &MouseDownEvent,
+        track: Track,
+        list: Arc<Vec<Track>>,
+        index: usize,
+        playlist_id: Option<String>,
+        is_download_item: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = Some(TrackContextMenu {
+            x: f32::from(event.position.x),
+            y: f32::from(event.position.y),
+            track,
+            list,
+            index,
+            playlist_id,
+            is_download_item,
+        });
+        cx.notify();
+    }
+
+    fn release_inactive_ui_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cover_image_cache
+            .update(cx, |cache, cx| cache.clear(window, cx));
+        cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(600))
+                .await;
+            if let Ok(api) = NativeMediaApi::global() {
+                api.trim_working_set();
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn hide_to_tray_low_memory(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let hwnd = self.cached_hwnd.or_else(|| {
+            let found = find_window_by_title("轻雪音乐");
+            self.cached_hwnd = found;
+            found
+        });
+        if let Some(hwnd) = hwnd {
             hide_window(hwnd);
             self.window_hidden = true;
-            // Drop transient UI caches so background playback uses minimal memory
+            self.context_menu = None;
+            // Drop transient GPU image textures & online listings for ultra-low background RAM
             self.search_results.clear();
             self.discover_playlists.clear();
-            self.cover_cache_map.clear();
+            self.cover_image_cache
+                .update(cx, |cache, cx| cache.clear(window, cx));
             if self.sync_device.is_some() {
                 self.sync_state = SyncState::PausedBackground;
             }
             cx.spawn(async move |_, cx| {
-                cx.background_executor().timer(Duration::from_millis(1200)).await;
+                cx.background_executor().timer(Duration::from_millis(900)).await;
                 if let Ok(api) = NativeMediaApi::global() {
                     api.trim_working_set();
                 }
@@ -591,10 +967,15 @@ impl LxPureApp {
     }
 
     fn restore_from_tray(&mut self, cx: &mut Context<Self>) {
-        if let Some(hwnd) = find_window_by_title("轻雪音乐") {
+        if let Some(hwnd) = self
+            .cached_hwnd
+            .or_else(|| find_window_by_title("轻雪音乐"))
+        {
+            self.cached_hwnd = Some(hwnd);
             restore_window(hwnd);
         }
         self.window_hidden = false;
+        self.window_minimized = false;
         if self.sync_device.is_some() && self.sync_state == SyncState::PausedBackground {
             self.sync_state = SyncState::Connected;
         }
@@ -764,14 +1145,48 @@ impl LxPureApp {
             }
         }
 
-        // 2. Poll native gapless playback engine
+        // 2. Detect minimized state so minimized taskbar playback also trims RAM & skips UI repaints
+        if !self.window_hidden {
+            let hwnd = self.cached_hwnd.or_else(|| {
+                let h = find_window_by_title("轻雪音乐");
+                self.cached_hwnd = h;
+                h
+            });
+            let minimized = hwnd.is_some_and(is_window_minimized);
+            if minimized && !self.window_minimized {
+                self.window_minimized = true;
+                self.release_inactive_ui_memory(window, cx);
+            } else if !minimized && self.window_minimized {
+                self.window_minimized = false;
+                self.last_ui_pos_bucket = u64::MAX;
+                cx.notify();
+            }
+        }
+
+        // 3. Auto-dismiss any transient toast after 4 seconds
+        let mut toast_expired = false;
+        if self.status_toast.is_some() {
+            match self.toast_shown_at {
+                None => self.toast_shown_at = Some(Instant::now()),
+                Some(at) if at.elapsed() >= Duration::from_secs(4) => {
+                    self.status_toast = None;
+                    self.toast_shown_at = None;
+                    toast_expired = true;
+                }
+                _ => {}
+            }
+        } else {
+            self.toast_shown_at = None;
+        }
+
+        // 4. Poll native gapless playback engine
         let (snap, advanced) = self.playback.poll();
         let pending_online = self.playback.take_pending_online();
-        let changed = snap.position_ms != self.snapshot.position_ms
-            || snap.is_playing != self.snapshot.is_playing
+        let state_changed = snap.is_playing != self.snapshot.is_playing
             || snap.duration_ms != self.snapshot.duration_ms
             || snap.current_index != self.snapshot.current_index
             || snap.error != self.snapshot.error;
+        let pos_changed = snap.position_ms != self.snapshot.position_ms;
         self.snapshot = snap;
         if let Some(track) = advanced {
             self.on_track_started(&track, window, cx);
@@ -779,11 +1194,24 @@ impl LxPureApp {
             self.resolve_and_play_online_at(idx, track, window, cx);
         }
         self.push_smtc_update();
-        if !self.window_hidden && !self.is_scrubbing && self.snapshot.duration_ms > 0 && changed {
-            let frac = (self.snapshot.position_ms as f32 / self.snapshot.duration_ms as f32).clamp(0.0, 1.0);
-            self.seek_slider.update(cx, |s, cx| s.set_value(frac, window, cx));
+
+        let ui_visible = !self.window_hidden && !self.window_minimized;
+        if !ui_visible {
+            return;
         }
-        if changed && !self.window_hidden {
+        let step_ms = if self.full_player_open { 100 } else { 500 };
+        let pos_bucket = self.snapshot.position_ms / step_ms;
+        let bucket_changed = pos_changed && pos_bucket != self.last_ui_pos_bucket;
+        if state_changed || bucket_changed {
+            self.last_ui_pos_bucket = pos_bucket;
+            if !self.is_scrubbing && self.snapshot.duration_ms > 0 {
+                let frac = (self.snapshot.position_ms as f32 / self.snapshot.duration_ms as f32)
+                    .clamp(0.0, 1.0);
+                self.seek_slider
+                    .update(cx, |s, cx| s.set_value(frac, window, cx));
+            }
+            cx.notify();
+        } else if toast_expired {
             cx.notify();
         }
     }
@@ -1190,7 +1618,7 @@ impl LxPureApp {
                             .gap(px(8.))
                             .child(
                                 div()
-                                    .size(px(20.))
+                                    .size(px(21.))
                                     .rounded(px(6.))
                                     .bg(linear_gradient(
                                         135.,
@@ -1200,7 +1628,11 @@ impl LxPureApp {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(Icon::new(IconName::Music2).size(px(12.)).text_color(rgb(0xFFFFFF))),
+                                    .child(
+                                        Icon::new(IconName::Music2)
+                                            .size(px(12.))
+                                            .text_color(rgb(0xFFFFFF)),
+                                    ),
                             )
                             .child(
                                 div()
@@ -1208,48 +1640,22 @@ impl LxPureApp {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_primary)
                                     .child("轻雪音乐"),
-                            )
-                            .child(
-                                div()
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded(px(99.))
-                                    .bg(p.accent_soft)
-                                    .text_size(px(10.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.accent)
-                                    .child("Rust · GPUI"),
                             ),
                     )
                     .child(
                         h_flex()
                             .items_center()
                             .gap(px(6.))
-                            .when_some(self.status_toast.as_ref(), |el, msg| {
-                                el.child(
-                                    div()
-                                        .px(px(9.))
-                                        .py(px(3.))
-                                        .rounded(px(99.))
-                                        .bg(p.accent_soft)
-                                        .text_size(px(11.))
-                                        .text_color(p.accent)
-                                        .child(msg.clone()),
-                                )
-                            })
                             .child(
                                 div()
                                     .id("theme-toggle")
                                     .cursor_pointer()
-                                    .px(px(8.))
-                                    .py(px(4.))
-                                    .rounded(px(8.))
+                                    .size(px(26.))
+                                    .rounded(px(7.))
                                     .hover(move |s| s.bg(p.surface_hover))
                                     .flex()
                                     .items_center()
-                                    .gap(px(5.))
-                                    .text_size(px(11.5))
-                                    .text_color(p.text_secondary)
+                                    .justify_center()
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.toggle_theme(window, cx);
                                     }))
@@ -1259,10 +1665,9 @@ impl LxPureApp {
                                         } else {
                                             IconName::Moon
                                         })
-                                        .size(px(13.))
+                                        .size(px(13.5))
                                         .text_color(p.text_secondary),
-                                    )
-                                    .child(if self.library.is_dark { "浅色" } else { "深色" }),
+                                    ),
                             ),
                     ),
             )
@@ -1296,10 +1701,13 @@ impl LxPureApp {
             .when(!selected, |el| el.hover(move |s| s.bg(p.surface_hover)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.destination = dest.clone();
-                this.adding_track_to_playlist = None;
+                this.playlist_picker_tracks = None;
+                this.context_menu = None;
                 this.multi_select_mode = false;
                 this.selected_track_ids.clear();
                 this.recording_hotkey = None;
+                this.track_list_scroll
+                    .scroll_to_item(0, gpui::ScrollStrategy::Top);
                 if matches!(this.destination, Destination::Settings) {
                     this.refresh_storage_stats();
                 }
@@ -1321,7 +1729,10 @@ impl LxPureApp {
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .overflow_hidden()
+                    .whitespace_nowrap()
+                    .truncate()
                     .text_size(px(13.))
                     .font_weight(if selected {
                         FontWeight::SEMIBOLD
@@ -1338,6 +1749,7 @@ impl LxPureApp {
             .when_some(badge, |el, text| {
                 el.child(
                     div()
+                        .flex_shrink_0()
                         .px(px(6.))
                         .py(px(1.))
                         .rounded(px(99.))
@@ -1380,14 +1792,102 @@ impl LxPureApp {
 
         let mut playlist_rows = v_flex().gap(px(2.));
         for pl in &self.library.playlists {
-            playlist_rows = playlist_rows.child(self.render_sidebar_item(
-                p,
-                Destination::Playlist(pl.id.clone()),
-                IconName::ListMusic,
-                pl.name.clone(),
-                Some(pl.tracks.len().to_string()),
-                cx,
-            ));
+            let selected = self.destination == Destination::Playlist(pl.id.clone());
+            let pl_id_nav = pl.id.clone();
+            let pl_id_del = pl.id.clone();
+            let pl_name_del = pl.name.clone();
+            let pl_count = pl.tracks.len();
+            playlist_rows = playlist_rows.child(
+                h_flex()
+                    .id(SharedString::from(format!("nav-pl-{}", pl.id)))
+                    .w_full()
+                    .h(px(34.))
+                    .px(px(10.))
+                    .rounded(px(10.))
+                    .cursor_pointer()
+                    .items_center()
+                    .gap(px(8.))
+                    .when(selected, |el| {
+                        el.bg(p.accent_soft)
+                            .border_1()
+                            .border_color(p.accent_border)
+                    })
+                    .when(!selected, |el| el.hover(move |s| s.bg(p.surface_hover)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.destination = Destination::Playlist(pl_id_nav.clone());
+                        this.playlist_picker_tracks = None;
+                        this.context_menu = None;
+                        this.multi_select_mode = false;
+                        this.selected_track_ids.clear();
+                        this.track_list_scroll
+                            .scroll_to_item(0, gpui::ScrollStrategy::Top);
+                        cx.notify();
+                    }))
+                    .child(
+                        Icon::new(IconName::ListMusic)
+                            .size(px(14.5))
+                            .text_color(if selected { p.accent } else { p.text_secondary }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .truncate()
+                            .text_size(px(13.))
+                            .font_weight(if selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if selected {
+                                p.text_primary
+                            } else {
+                                p.text_secondary
+                            })
+                            .child(pl.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.5))
+                            .text_color(if selected { p.accent } else { p.text_tertiary })
+                            .child(pl_count.to_string()),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("sidebar-del-pl-{}", pl.id)))
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .size(px(20.))
+                            .rounded(px(6.))
+                            .hover(move |s| s.bg(rgba(0xE11D4822)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.request_confirm(
+                                    "删除歌单",
+                                    format!(
+                                        "确定删除歌单「{pl_name_del}」吗？歌单内的 {pl_count} 首曲目记录将被移除，此操作无法撤销。"
+                                    ),
+                                    "确认删除",
+                                    ConfirmAction::DeletePlaylist {
+                                        id: pl_id_del.clone(),
+                                        name: pl_name_del.clone(),
+                                    },
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                Icon::new(IconName::X)
+                                    .size(px(11.))
+                                    .text_color(p.text_tertiary),
+                            ),
+                    ),
+            );
         }
 
         v_flex()
@@ -1515,34 +2015,27 @@ impl LxPureApp {
                     .border_color(p.hairline)
                     .child(self.render_sidebar_item(p, Destination::Sources, IconName::Zap, "音源".into(), sources_badge, cx))
                     .child(self.render_sidebar_item(p, Destination::Settings, IconName::Settings, "设置".into(), None, cx))
-                    .child(
-                        h_flex()
-                            .mt(px(6.))
-                            .px(px(10.))
-                            .py(px(6.))
-                            .rounded(px(10.))
-                            .bg(p.surface)
-                            .border_1()
-                            .border_color(p.hairline)
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .size(px(7.))
-                                    .rounded(px(99.))
-                                    .bg(if engine_ok { p.success } else { p.danger }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(p.text_secondary)
-                                    .child(if engine_ok {
-                                        "lxaudio 原生引擎就绪"
-                                    } else {
-                                        "未加载原生音频库"
-                                    }),
-                            ),
-                    ),
+                    .when(!engine_ok, |el| {
+                        el.child(
+                            h_flex()
+                                .mt(px(6.))
+                                .px(px(10.))
+                                .py(px(6.))
+                                .rounded(px(10.))
+                                .bg(rgba(0xE11D481A))
+                                .border_1()
+                                .border_color(rgba(0xE11D4844))
+                                .items_center()
+                                .gap(px(8.))
+                                .child(div().size(px(7.)).rounded(px(99.)).bg(p.danger))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(p.danger)
+                                        .child("未加载原生音频库"),
+                                ),
+                        )
+                    }),
             )
     }
 
@@ -1611,13 +2104,290 @@ impl LxPureApp {
             )
     }
 
+    pub(crate) fn render_list_batch_bar(
+        &self,
+        p: LxPalette,
+        prefix: &'static str,
+        tracks: &[Track],
+        playlist_id: Option<String>,
+        is_downloads_page: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let total = tracks.len();
+        let selected_tracks: Vec<Track> = tracks
+            .iter()
+            .filter(|t| self.selected_track_ids.contains(&t.id))
+            .cloned()
+            .collect();
+        let selected_count = selected_tracks.len();
+        let all_ids: HashSet<String> = tracks.iter().map(|t| t.id.clone()).collect();
+        let all_selected = total > 0 && selected_count == total;
+        let has_online_selected = selected_tracks
+            .iter()
+            .any(|t| t.source != MusicSource::Local);
+        let preferred = self.download_quality;
+        let sel_for_play = selected_tracks.clone();
+        let sel_for_pl = selected_tracks.clone();
+        let sel_for_dl = selected_tracks.clone();
+        let sel_ids_rm: Vec<String> = selected_tracks.iter().map(|t| t.id.clone()).collect();
+
+        h_flex()
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{prefix}-toggle-multi")))
+                            .cursor_pointer()
+                            .px(px(11.))
+                            .py(px(5.))
+                            .rounded(px(99.))
+                            .bg(if self.multi_select_mode {
+                                p.accent_soft
+                            } else {
+                                p.surface
+                            })
+                            .border_1()
+                            .border_color(if self.multi_select_mode {
+                                p.accent_border
+                            } else {
+                                p.hairline
+                            })
+                            .hover(move |s| s.border_color(p.accent_border))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if self.multi_select_mode {
+                                p.accent
+                            } else {
+                                p.text_secondary
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.multi_select_mode = !this.multi_select_mode;
+                                if !this.multi_select_mode {
+                                    this.selected_track_ids.clear();
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(IconName::ListChecks)
+                                    .size(px(13.))
+                                    .text_color(if self.multi_select_mode {
+                                        p.accent
+                                    } else {
+                                        p.text_secondary
+                                    }),
+                            )
+                            .child(if self.multi_select_mode { "退出多选" } else { "多选" }),
+                    )
+                    .when(self.multi_select_mode, |el| {
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("{prefix}-select-all")))
+                                .cursor_pointer()
+                                .px(px(10.))
+                                .py(px(5.))
+                                .rounded(px(99.))
+                                .bg(p.surface)
+                                .border_1()
+                                .border_color(p.hairline)
+                                .hover(move |s| s.bg(p.surface_elevated))
+                                .text_size(px(11.5))
+                                .text_color(p.text_secondary)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if all_selected {
+                                        this.selected_track_ids.clear();
+                                    } else {
+                                        this.selected_track_ids = all_ids.clone();
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(if all_selected { "取消全选" } else { "全选" }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(p.text_secondary)
+                                .child(format!("已选 {selected_count} / {total} 首")),
+                        )
+                    })
+                    .when(!self.multi_select_mode, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(p.text_tertiary)
+                                .child("右键歌曲可打开菜单或进入多选"),
+                        )
+                    }),
+            )
+            .when(self.multi_select_mode && selected_count > 0, |el| {
+                let rm_pl = playlist_id.clone();
+                let rm_ids_pl = sel_ids_rm.clone();
+                let rm_ids_dl = sel_ids_rm.clone();
+                el.child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("{prefix}-batch-play")))
+                                .cursor_pointer()
+                                .px(px(11.))
+                                .py(px(5.))
+                                .rounded(px(99.))
+                                .bg(p.surface)
+                                .border_1()
+                                .border_color(p.hairline_strong)
+                                .hover(move |s| s.bg(p.surface_elevated))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_size(px(11.5))
+                                .text_color(p.text_primary)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.play_tracks(sel_for_play.clone(), 0, window, cx);
+                                }))
+                                .child(Icon::new(IconName::Play).size(px(12.)).text_color(p.accent))
+                                .child("播放所选"),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("{prefix}-batch-add-pl")))
+                                .cursor_pointer()
+                                .px(px(11.))
+                                .py(px(5.))
+                                .rounded(px(99.))
+                                .bg(p.accent_soft)
+                                .border_1()
+                                .border_color(p.accent_border)
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.accent)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_playlist_picker(sel_for_pl.clone(), cx);
+                                }))
+                                .child(
+                                    Icon::new(IconName::ListPlus)
+                                        .size(px(12.5))
+                                        .text_color(p.accent),
+                                )
+                                .child(format!("加到歌单 ({selected_count})")),
+                        )
+                        .when(has_online_selected && !is_downloads_page, |el| {
+                            el.child(
+                                div()
+                                    .id(SharedString::from(format!("{prefix}-batch-dl")))
+                                    .cursor_pointer()
+                                    .px(px(11.))
+                                    .py(px(5.))
+                                    .rounded(px(99.))
+                                    .bg(p.accent)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x04141F))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.enqueue_batch_downloads(
+                                            sel_for_dl.clone(),
+                                            preferred,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::Download)
+                                            .size(px(12.))
+                                            .text_color(rgb(0x04141F)),
+                                    )
+                                    .child(format!("批量下载 ({selected_count})")),
+                            )
+                        })
+                        .when_some(rm_pl, |el, pl_id| {
+                            el.child(
+                                div()
+                                    .id(SharedString::from(format!("{prefix}-batch-rm-pl")))
+                                    .cursor_pointer()
+                                    .px(px(11.))
+                                    .py(px(5.))
+                                    .rounded(px(99.))
+                                    .bg(rgba(0xE11D481A))
+                                    .border_1()
+                                    .border_color(rgba(0xE11D4844))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.danger)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let n = rm_ids_pl.len();
+                                        this.request_confirm(
+                                            "批量移出歌单",
+                                            format!("确定将选中的 {n} 首歌曲从当前歌单移出吗？"),
+                                            "确认移出",
+                                            ConfirmAction::RemovePlaylistTracks {
+                                                playlist_id: pl_id.clone(),
+                                                track_ids: rm_ids_pl.clone(),
+                                            },
+                                            cx,
+                                        );
+                                    }))
+                                    .child(format!("移出歌单 ({selected_count})")),
+                            )
+                        })
+                        .when(is_downloads_page, |el| {
+                            el.child(
+                                div()
+                                    .id(SharedString::from(format!("{prefix}-batch-rm-dl")))
+                                    .cursor_pointer()
+                                    .px(px(11.))
+                                    .py(px(5.))
+                                    .rounded(px(99.))
+                                    .bg(rgba(0xE11D481A))
+                                    .border_1()
+                                    .border_color(rgba(0xE11D4844))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.danger)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let n = rm_ids_dl.len();
+                                        this.request_confirm(
+                                            "删除离线文件",
+                                            format!("确定永久删除选中的 {n} 个本地离线音频文件吗？此操作无法撤销。"),
+                                            "确认删除",
+                                            ConfirmAction::DeleteDownloads {
+                                                track_ids: rm_ids_dl.clone(),
+                                            },
+                                            cx,
+                                        );
+                                    }))
+                                    .child(format!("删除离线文件 ({selected_count})")),
+                            )
+                        }),
+                )
+            })
+    }
+
     fn render_track_table(
         &self,
         p: LxPalette,
+        prefix: &'static str,
         tracks: Vec<Track>,
         playlist_id_for_remove: Option<String>,
         empty_title: &'static str,
         empty_hint: &'static str,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if tracks.is_empty() {
@@ -1648,371 +2418,463 @@ impl LxPureApp {
                 .into_any_element();
         }
 
-        let playing_id = self.snapshot.current_track.as_ref().map(|t| t.id.as_str());
-        let mut rows = v_flex().gap(px(4.));
-
-        for (idx, track) in tracks.iter().enumerate() {
-            let is_current = playing_id == Some(track.id.as_str());
-            let is_fav = self.library.is_favorite(&track.id);
-            let tracks_for_play = tracks.clone();
-            let track_for_fav = track.clone();
-            let track_for_pl = track.clone();
-            let track_for_k = track.clone();
-            let track_for_kpl = track.clone();
-            let in_kpl = self.is_in_karaoke_playlist(track);
-            let remove_pl_id = playlist_id_for_remove.clone();
-            let track_id_remove = track.id.clone();
-            let row_id = SharedString::from(format!("track-row-{idx}-{}", track.id));
-            let fav_id = SharedString::from(format!("track-fav-{idx}-{}", track.id));
-            let add_id = SharedString::from(format!("track-add-{idx}-{}", track.id));
-            let k_id = SharedString::from(format!("track-k-{idx}-{}", track.id));
-            let kpl_id = SharedString::from(format!("track-kpl-{idx}-{}", track.id));
-            let rm_id = SharedString::from(format!("track-rm-{idx}-{}", track.id));
-
-            rows = rows.child(
-                h_flex()
-                    .id(row_id)
-                    .w_full()
-                    .h(px(58.))
-                    .px(px(12.))
-                    .rounded(px(12.))
-                    .cursor_pointer()
-                    .items_center()
-                    .gap(px(12.))
-                    .when(is_current, |el| {
-                        el.bg(p.accent_soft)
-                            .border_1()
-                            .border_color(p.accent_border)
-                    })
-                    .when(!is_current, |el| el.hover(move |s| s.bg(p.surface_hover)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.play_tracks(tracks_for_play.clone(), idx, window, cx);
-                    }))
-                    .child(
-                        div()
-                            .w(px(26.))
-                            .text_size(px(12.))
-                            .font_weight(if is_current {
-                                FontWeight::BOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if is_current { p.accent } else { p.text_tertiary })
-                            .child(format!("{:02}", idx + 1)),
-                    )
-                    .child(render_cover_art(
-                        self.resolved_cover_for(track).as_deref(),
-                        40.,
-                        8.,
-                    ))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_size(px(13.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if is_current { p.accent } else { p.text_primary })
-                                    .child(track.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(p.text_secondary)
-                                    .child(track.artist.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(px(180.))
-                            .overflow_hidden()
-                            .text_size(px(12.))
-                            .text_color(p.text_tertiary)
-                            .child(if track.album.is_empty() {
-                                "—".to_string()
-                            } else {
-                                track.album.clone()
-                            }),
-                    )
-                    .when_some(self.render_downloaded_badge(p, &track.id), |el, badge| {
-                        el.child(badge)
-                    })
-                    .when(self.downloaded_quality(&track.id).is_none(), |el| {
-                        el.when_some(track.format_badge.clone(), |el, badge| {
-                            el.child(
-                                div()
-                                    .px(px(6.))
-                                    .py(px(2.))
-                                    .rounded(px(5.))
-                                    .bg(p.surface_elevated)
-                                    .text_size(px(10.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_secondary)
-                                    .child(badge),
-                            )
-                        })
-                    })
-                    .child(
-                        div()
-                            .w(px(46.))
-                            .text_size(px(12.))
-                            .text_color(p.text_tertiary)
-                            .child(track.formatted_duration()),
-                    )
-                    .child(
-                        div()
-                            .id(fav_id)
-                            .cursor_pointer()
-                            .size(px(28.))
-                            .rounded(px(99.))
-                            .hover(move |s| s.bg(p.surface_elevated))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.toggle_track_favorite(&track_for_fav, cx);
-                            }))
-                            .child(
-                                Icon::new(IconName::Heart)
-                                    .size(px(14.))
-                                    .text_color(if is_fav { p.danger } else { p.text_tertiary }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id(add_id)
-                            .cursor_pointer()
-                            .size(px(28.))
-                            .rounded(px(99.))
-                            .hover(move |s| s.bg(p.surface_elevated))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.adding_track_to_playlist = Some(track_for_pl.clone());
-                                cx.notify();
-                            }))
-                            .child(Icon::new(IconName::Plus).size(px(14.)).text_color(p.text_secondary)),
-                    )
-                    .child(
-                        div()
-                            .id(k_id)
-                            .cursor_pointer()
-                            .size(px(28.))
-                            .rounded(px(99.))
-                            .hover(move |s| s.bg(p.surface_elevated))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.open_karaoke_for_track(track_for_k.clone(), cx);
-                            }))
-                            .child(Icon::new(IconName::MicVocal).size(px(14.)).text_color(p.accent)),
-                    )
-                    .child(
-                        div()
-                            .id(kpl_id)
-                            .cursor_pointer()
-                            .px(px(6.))
-                            .py(px(2.))
-                            .rounded(px(6.))
-                            .bg(if in_kpl { p.accent_soft } else { p.surface_elevated })
-                            .text_size(px(10.))
-                            .text_color(if in_kpl { p.accent } else { p.text_tertiary })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.toggle_karaoke_playlist_track(&track_for_kpl, cx);
-                            }))
-                            .child(if in_kpl { "已点K" } else { "+K单" }),
-                    )
-                    .when_some(remove_pl_id, |el, pl_id| {
-                        el.child(
-                            div()
-                                .id(rm_id)
-                                .cursor_pointer()
-                                .size(px(28.))
-                                .rounded(px(99.))
-                                .hover(move |s| s.bg(p.surface_elevated))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.library.remove_track_from_playlist(&pl_id, &track_id_remove);
-                                    this.save_library();
-                                    cx.notify();
-                                }))
-                                .child(Icon::new(IconName::X).size(px(13.)).text_color(p.text_tertiary)),
-                        )
-                    }),
-            );
-        }
+        let show_album = f32::from(window.viewport_size().width) >= 1080.0;
+        let tracks_arc = Arc::new(tracks);
+        let item_count = tracks_arc.len();
+        let list_id = SharedString::from(format!("{prefix}-uniform-list"));
+        let scroll_handle = self.track_list_scroll.clone();
 
         v_flex()
             .flex_1()
             .min_h_0()
             .w_full()
-            .rounded(px(18.))
-            .bg(p.surface)
-            .border_1()
-            .border_color(p.hairline)
-            .p(px(10.))
+            .gap(px(10.))
+            .child(self.render_list_batch_bar(
+                p,
+                prefix,
+                tracks_arc.as_slice(),
+                playlist_id_for_remove.clone(),
+                false,
+                cx,
+            ))
             .child(
-                div()
-                    .id("track-table-scroll")
+                v_flex()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .child(rows),
+                    .w_full()
+                    .rounded(px(16.))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.hairline)
+                    .p(px(8.))
+                    .child(
+                        uniform_list(
+                            list_id,
+                            item_count,
+                            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                                let end = range.end.min(tracks_arc.len());
+                                let start = range.start.min(end);
+                                this.ensure_visible_covers(&tracks_arc[start..end], cx);
+
+                                let playing_id = this
+                                    .snapshot
+                                    .current_track
+                                    .as_ref()
+                                    .map(|t| t.id.as_str());
+                                let multi_mode = this.multi_select_mode;
+                                let mut out = Vec::with_capacity(end - start);
+
+                                for idx in start..end {
+                                    let track = &tracks_arc[idx];
+                                    let is_current = playing_id == Some(track.id.as_str());
+                                    let is_fav = this.library.is_favorite(&track.id);
+                                    let is_selected = this.selected_track_ids.contains(&track.id);
+                                    let cover_local = this.resolved_cover_for(track);
+                                    let list_play = Arc::clone(&tracks_arc);
+                                    let list_ctx = Arc::clone(&tracks_arc);
+                                    let list_more = Arc::clone(&tracks_arc);
+                                    let track_for_fav = track.clone();
+                                    let track_for_pl = track.clone();
+                                    let track_for_ctx = track.clone();
+                                    let track_for_more = track.clone();
+                                    let tid_toggle = track.id.clone();
+                                    let remove_pl_id = playlist_id_for_remove.clone();
+                                    let ctx_pl_id = playlist_id_for_remove.clone();
+                                    let more_pl_id = playlist_id_for_remove.clone();
+                                    let track_id_rm = track.id.clone();
+                                    let track_title_rm = track.title.clone();
+
+                                    out.push(
+                                        h_flex()
+                                            .id(SharedString::from(format!(
+                                                "{prefix}-row-{idx}"
+                                            )))
+                                            .w_full()
+                                            .h(px(60.))
+                                            .px(px(10.))
+                                            .py(px(4.))
+                                            .rounded(px(11.))
+                                            .cursor_pointer()
+                                            .items_center()
+                                            .gap(px(10.))
+                                            .when(is_current || is_selected, |el| {
+                                                el.bg(p.accent_soft)
+                                                    .border_1()
+                                                    .border_color(p.accent_border)
+                                            })
+                                            .when(!is_current && !is_selected, |el| {
+                                                el.hover(move |s| s.bg(p.surface_hover))
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Right,
+                                                cx.listener(move |this, ev, _, cx| {
+                                                    this.open_track_context_menu(
+                                                        ev,
+                                                        track_for_ctx.clone(),
+                                                        Arc::clone(&list_ctx),
+                                                        idx,
+                                                        ctx_pl_id.clone(),
+                                                        false,
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.context_menu = None;
+                                                if multi_mode {
+                                                    if !this.selected_track_ids.remove(&tid_toggle)
+                                                    {
+                                                        this.selected_track_ids
+                                                            .insert(tid_toggle.clone());
+                                                    }
+                                                    cx.notify();
+                                                } else {
+                                                    this.play_tracks(
+                                                        (*list_play).clone(),
+                                                        idx,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            }))
+                                            .when(multi_mode, |el| {
+                                                el.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .size(px(18.))
+                                                        .rounded(px(5.))
+                                                        .border_1()
+                                                        .border_color(if is_selected {
+                                                            p.accent
+                                                        } else {
+                                                            p.hairline_strong
+                                                        })
+                                                        .bg(if is_selected {
+                                                            p.accent
+                                                        } else {
+                                                            p.surface_elevated
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .when(is_selected, |box_el| {
+                                                            box_el.child(
+                                                                Icon::new(IconName::Check)
+                                                                    .size(px(11.5))
+                                                                    .text_color(rgb(0x04141F)),
+                                                            )
+                                                        }),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .w(px(26.))
+                                                    .flex_shrink_0()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(if is_current {
+                                                        FontWeight::BOLD
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .text_color(if is_current {
+                                                        p.accent
+                                                    } else {
+                                                        p.text_tertiary
+                                                    })
+                                                    .child(format!("{:02}", idx + 1)),
+                                            )
+                                            .child(render_cover_art(
+                                                cover_local.as_deref(),
+                                                42.,
+                                                8.,
+                                            ))
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .gap(px(2.))
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .overflow_hidden()
+                                                            .whitespace_nowrap()
+                                                            .truncate()
+                                                            .text_size(px(13.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(if is_current {
+                                                                p.accent
+                                                            } else {
+                                                                p.text_primary
+                                                            })
+                                                            .child(track.title.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .overflow_hidden()
+                                                            .whitespace_nowrap()
+                                                            .truncate()
+                                                            .text_size(px(12.))
+                                                            .text_color(p.text_secondary)
+                                                            .child(track.artist.clone()),
+                                                    ),
+                                            )
+                                            .when(show_album, |el| {
+                                                el.child(
+                                                    div()
+                                                        .w(px(150.))
+                                                        .flex_shrink_0()
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .truncate()
+                                                        .text_size(px(12.))
+                                                        .text_color(p.text_tertiary)
+                                                        .child(if track.album.is_empty() {
+                                                            "—".to_string()
+                                                        } else {
+                                                            track.album.clone()
+                                                        }),
+                                                )
+                                            })
+                                            .child(
+                                                h_flex()
+                                                    .flex_shrink_0()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .when_some(
+                                                        this.render_downloaded_badge(p, &track.id),
+                                                        |el, badge| el.child(badge),
+                                                    )
+                                                    .when(
+                                                        this.downloaded_quality(&track.id)
+                                                            .is_none(),
+                                                        |el| {
+                                                            el.when_some(
+                                                                track.format_badge.clone(),
+                                                                |el, badge| {
+                                                                    el.child(
+                                                                        div()
+                                                                            .px(px(6.))
+                                                                            .py(px(2.))
+                                                                            .rounded(px(5.))
+                                                                            .bg(p.surface_elevated)
+                                                                            .text_size(px(10.))
+                                                                            .font_weight(
+                                                                                FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .text_color(
+                                                                                p.text_secondary,
+                                                                            )
+                                                                            .child(badge),
+                                                                    )
+                                                                },
+                                                            )
+                                                        },
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(px(42.))
+                                                            .text_size(px(11.5))
+                                                            .text_color(p.text_tertiary)
+                                                            .child(track.formatted_duration()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "{prefix}-fav-{idx}"
+                                                            )))
+                                                            .cursor_pointer()
+                                                            .size(px(28.))
+                                                            .rounded(px(99.))
+                                                            .hover(move |s| {
+                                                                s.bg(p.surface_elevated)
+                                                            })
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.toggle_track_favorite(
+                                                                        &track_for_fav,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                Icon::new(IconName::Heart)
+                                                                    .size(px(14.))
+                                                                    .text_color(if is_fav {
+                                                                        p.danger
+                                                                    } else {
+                                                                        p.text_tertiary
+                                                                    }),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "{prefix}-add-{idx}"
+                                                            )))
+                                                            .cursor_pointer()
+                                                            .size(px(28.))
+                                                            .rounded(px(99.))
+                                                            .hover(move |s| {
+                                                                s.bg(p.surface_elevated)
+                                                            })
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.open_playlist_picker(
+                                                                        vec![track_for_pl.clone()],
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                Icon::new(IconName::ListPlus)
+                                                                    .size(px(14.5))
+                                                                    .text_color(p.text_secondary),
+                                                            ),
+                                                    )
+                                                    .when_some(remove_pl_id, |el, pl_id| {
+                                                        el.child(
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "{prefix}-rm-{idx}"
+                                                                )))
+                                                                .cursor_pointer()
+                                                                .size(px(28.))
+                                                                .rounded(px(99.))
+                                                                .hover(move |s| {
+                                                                    s.bg(rgba(0xE11D4822))
+                                                                })
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.request_confirm(
+                                                                            "移出歌单",
+                                                                            format!(
+                                                                                "确定将「{track_title_rm}」从当前歌单移出吗？"
+                                                                            ),
+                                                                            "确认移出",
+                                                                            ConfirmAction::RemovePlaylistTracks {
+                                                                                playlist_id: pl_id
+                                                                                    .clone(),
+                                                                                track_ids: vec![
+                                                                                    track_id_rm
+                                                                                        .clone(),
+                                                                                ],
+                                                                            },
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(
+                                                                    Icon::new(IconName::X)
+                                                                        .size(px(13.))
+                                                                        .text_color(
+                                                                            p.text_tertiary,
+                                                                        ),
+                                                                ),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "{prefix}-more-{idx}"
+                                                            )))
+                                                            .cursor_pointer()
+                                                            .size(px(28.))
+                                                            .rounded(px(99.))
+                                                            .hover(move |s| {
+                                                                s.bg(p.surface_elevated)
+                                                            })
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(
+                                                                    move |this, ev, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.open_track_context_menu(
+                                                                            ev,
+                                                                            track_for_more.clone(),
+                                                                            Arc::clone(&list_more),
+                                                                            idx,
+                                                                            more_pl_id.clone(),
+                                                                            false,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ),
+                                                            )
+                                                            .child(
+                                                                Icon::new(IconName::Ellipsis)
+                                                                    .size(px(14.))
+                                                                    .text_color(p.text_secondary),
+                                                            ),
+                                                    ),
+                                            ),
+                                    );
+                                }
+                                out
+                            }),
+                        )
+                        .track_scroll(&scroll_handle)
+                        .flex_1()
+                        .size_full(),
+                    ),
             )
             .into_any_element()
     }
 
-    fn render_add_to_playlist_bar(&self, p: LxPalette, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let track = self.adding_track_to_playlist.as_ref()?.clone();
-        let mut pills = h_flex().flex_wrap().items_center().gap(px(8.));
-        if self.library.playlists.is_empty() {
-            pills = pills.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(p.text_secondary)
-                    .child("暂无自建歌单，请先在左侧「我的歌单」点 + 新建"),
-            );
-        } else {
-            for pl in &self.library.playlists {
-                let pl_id = pl.id.clone();
-                let pl_name = pl.name.clone();
-                let t = track.clone();
-                let pill_id = SharedString::from(format!("pick-pl-{pl_id}"));
-                pills = pills.child(
-                    div()
-                        .id(pill_id)
-                        .cursor_pointer()
-                        .px(px(10.))
-                        .py(px(5.))
-                        .rounded(px(99.))
-                        .bg(p.accent_soft)
-                        .border_1()
-                        .border_color(p.accent_border)
-                        .text_size(px(12.))
-                        .text_color(p.accent)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let added = this.library.add_track_to_playlist(&pl_id, &t);
-                            this.save_library();
-                            this.adding_track_to_playlist = None;
-                            this.status_toast = Some(if added {
-                                format!("已加入歌单「{pl_name}」")
-                            } else {
-                                format!("歌单「{pl_name}」中已有该曲目")
-                            });
-                            cx.notify();
-                        }))
-                        .child(pl.name.clone()),
-                );
-            }
-        }
-
-        Some(
-            h_flex()
-                .w_full()
-                .px(px(14.))
-                .py(px(10.))
-                .rounded(px(12.))
-                .bg(p.surface_elevated)
-                .border_1()
-                .border_color(p.accent_border)
-                .items_center()
-                .justify_between()
-                .gap(px(10.))
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_primary)
-                                .child(format!("添加「{}」到歌单：", track.title)),
-                        )
-                        .child(pills),
-                )
-                .child(
-                    div()
-                        .id("close-add-pl-bar")
-                        .cursor_pointer()
-                        .size(px(24.))
-                        .rounded(px(99.))
-                        .hover(move |s| s.bg(p.surface_hover))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.adding_track_to_playlist = None;
-                            cx.notify();
-                        }))
-                        .child(Icon::new(IconName::X).size(px(13.)).text_color(p.text_secondary)),
-                )
-                .into_any_element(),
-        )
-    }
-
-    fn render_content(&self, p: LxPalette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_content(
+        &self,
+        p: LxPalette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let title = self.destination.title(&self.library);
         let subtitle = self.destination.subtitle();
 
         let mut container = v_flex()
             .flex_1()
+            .min_w_0()
             .h_full()
             .min_h_0()
             .bg(p.background)
-            .p(px(24.))
-            .gap(px(16.))
+            .px(px(24.))
+            .py(px(18.))
+            .gap(px(14.))
             .child(
                 v_flex()
-                    .gap(px(4.))
+                    .gap(px(3.))
                     .child(
                         div()
-                            .text_size(px(26.))
+                            .text_size(px(24.))
                             .font_weight(FontWeight::BOLD)
                             .text_color(p.text_primary)
                             .child(title),
                     )
                     .child(
                         div()
-                            .text_size(px(13.))
+                            .text_size(px(12.5))
                             .text_color(p.text_secondary)
                             .child(subtitle),
                     ),
             );
 
-        if let Some(bar) = self.render_add_to_playlist_bar(p, cx) {
-            container = container.child(bar);
-        }
-
         match &self.destination {
             Destination::Library => {
-                let codec_summary = match &self.diagnostics.audio_caps {
-                    Some(c) => format!(
-                        "ABI v{} · Vorbis {} · Opus {} · {} 输出 / {} 录音",
-                        c.abi_version,
-                        if c.supports_vorbis { "✓" } else { "—" },
-                        if c.supports_opus { "✓" } else { "—" },
-                        self.diagnostics.playback_device_count,
-                        self.diagnostics.capture_device_count
-                    ),
-                    None => self
-                        .diagnostics
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "未加载".to_string()),
-                };
                 container = container
                     .child(
                         h_flex()
@@ -2043,15 +2905,6 @@ impl LxPureApp {
                                 format!("{} 个", self.library.playlists.len()),
                                 format!("最近播放 {} 首", self.library.recent.len()),
                                 Some(Destination::Recent),
-                                cx,
-                            ))
-                            .child(Self::render_stat_card(
-                                p,
-                                IconName::Headphones,
-                                "原生输出设备",
-                                self.diagnostics.default_output.clone(),
-                                codec_summary,
-                                None,
                                 cx,
                             )),
                     )
@@ -2089,20 +2942,26 @@ impl LxPureApp {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.pick_and_add_local_folder(cx);
                                     }))
-                                    .child(Icon::new(IconName::FolderPlus).size(px(14.)).text_color(p.accent))
+                                    .child(
+                                        Icon::new(IconName::FolderPlus)
+                                            .size(px(14.))
+                                            .text_color(p.accent),
+                                    )
                                     .child("添加本地文件夹"),
                             ),
                     )
                     .child(self.render_track_table(
                         p,
+                        "lib",
                         if self.library.recent.is_empty() {
-                            self.library.local_tracks.iter().take(50).cloned().collect()
+                            self.library.local_tracks.iter().take(100).cloned().collect()
                         } else {
-                            self.library.recent.iter().take(50).cloned().collect()
+                            self.library.recent.iter().take(100).cloned().collect()
                         },
                         None,
                         "还没有导入本地曲库",
-                        "点击右上角「添加本地文件夹」即可开始无隙无损播放",
+                        "点击右上角「添加本地文件夹」或前往「搜索 / 发现」开始聆听",
+                        window,
                         cx,
                     ));
             }
@@ -2138,16 +2997,39 @@ impl LxPureApp {
                             .border_color(p.hairline)
                             .items_center()
                             .gap(px(6.))
-                            .child(Icon::new(IconName::FolderOpen).size(px(12.)).text_color(p.text_secondary))
-                            .child(div().text_size(px(11.5)).text_color(p.text_secondary).child(folder.clone()))
+                            .child(
+                                Icon::new(IconName::FolderOpen)
+                                    .size(px(12.))
+                                    .text_color(p.text_secondary),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_secondary)
+                                    .child(folder.clone()),
+                            )
                             .child(
                                 div()
                                     .id(chip_id)
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.remove_local_folder(&f_remove, cx);
+                                        this.request_confirm(
+                                            "移除本地文件夹",
+                                            format!(
+                                                "确定从音乐库移除文件夹「{f_remove}」吗？磁盘上的音频文件不会被删除。"
+                                            ),
+                                            "确认移除",
+                                            ConfirmAction::RemoveLocalFolder {
+                                                folder: f_remove.clone(),
+                                            },
+                                            cx,
+                                        );
                                     }))
-                                    .child(Icon::new(IconName::X).size(px(11.)).text_color(p.text_tertiary)),
+                                    .child(
+                                        Icon::new(IconName::X)
+                                            .size(px(11.))
+                                            .text_color(p.text_tertiary),
+                                    ),
                             ),
                     );
                 }
@@ -2156,11 +3038,13 @@ impl LxPureApp {
                     .child(
                         h_flex()
                             .w_full()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
                             .gap(px(10.))
                             .child(
                                 h_flex()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap(px(8.))
                                     .child(
@@ -2179,10 +3063,19 @@ impl LxPureApp {
                                             .text_color(rgb(0x04141F))
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 if !play_all_tracks.is_empty() {
-                                                    this.play_tracks(play_all_tracks.clone(), 0, window, cx);
+                                                    this.play_tracks(
+                                                        play_all_tracks.clone(),
+                                                        0,
+                                                        window,
+                                                        cx,
+                                                    );
                                                 }
                                             }))
-                                            .child(Icon::new(IconName::Play).size(px(13.)).text_color(rgb(0x04141F)))
+                                            .child(
+                                                Icon::new(IconName::Play)
+                                                    .size(px(13.))
+                                                    .text_color(rgb(0x04141F)),
+                                            )
                                             .child(format!("播放全部 ({})", filtered.len())),
                                     )
                                     .child(
@@ -2204,7 +3097,11 @@ impl LxPureApp {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.pick_and_add_local_folder(cx);
                                             }))
-                                            .child(Icon::new(IconName::FolderPlus).size(px(14.)).text_color(p.accent))
+                                            .child(
+                                                Icon::new(IconName::FolderPlus)
+                                                    .size(px(14.))
+                                                    .text_color(p.accent),
+                                            )
                                             .child("添加文件夹"),
                                     )
                                     .child(
@@ -2226,19 +3123,31 @@ impl LxPureApp {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.rescan_local_folders(cx);
                                             }))
-                                            .child(Icon::new(IconName::RefreshCw).size(px(13.)).text_color(p.text_secondary))
-                                            .child(if self.scanning_local { "扫描中…" } else { "重新扫描" }),
+                                            .child(
+                                                Icon::new(IconName::RefreshCw)
+                                                    .size(px(13.))
+                                                    .text_color(p.text_secondary),
+                                            )
+                                            .child(if self.scanning_local {
+                                                "扫描中…"
+                                            } else {
+                                                "重新扫描"
+                                            }),
                                     ),
                             )
-                            .child(div().w(px(240.)).child(Input::new(&self.filter_input))),
+                            .child(div().w(px(220.)).child(Input::new(&self.filter_input))),
                     )
-                    .when(!self.library.local_folders.is_empty(), |el| el.child(folder_chips))
+                    .when(!self.library.local_folders.is_empty(), |el| {
+                        el.child(folder_chips)
+                    })
                     .child(self.render_track_table(
                         p,
+                        "local",
                         filtered,
                         None,
                         "本地音乐列表为空",
                         "点击「添加文件夹」导入 FLAC / WAV / MP3 / M4A / OGG / OPUS 音频",
+                        window,
                         cx,
                     ));
             }
@@ -2265,17 +3174,23 @@ impl LxPureApp {
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.play_tracks(play_all.clone(), 0, window, cx);
                                     }))
-                                    .child(Icon::new(IconName::Play).size(px(13.)).text_color(rgb(0x04141F)))
+                                    .child(
+                                        Icon::new(IconName::Play)
+                                            .size(px(13.))
+                                            .text_color(rgb(0x04141F)),
+                                    )
                                     .child(format!("播放全部 ({})", tracks.len())),
                             ),
                         )
                     })
                     .child(self.render_track_table(
                         p,
+                        "fav",
                         tracks,
                         None,
                         "还没有喜欢的歌曲",
                         "点击任意曲目右侧的红心即可收藏到这里",
+                        window,
                         cx,
                     ));
             }
@@ -2283,24 +3198,28 @@ impl LxPureApp {
                 let tracks = self.library.recent.clone();
                 container = container.child(self.render_track_table(
                     p,
+                    "recent",
                     tracks,
                     None,
                     "还没有最近播放记录",
                     "播放任意歌曲后会自动记录在这里",
+                    window,
                     cx,
                 ));
             }
             Destination::Playlist(pl_id) => {
                 let pl_id_owned = pl_id.clone();
-                let tracks = self
+                let (pl_name, tracks) = self
                     .library
                     .playlists
                     .iter()
                     .find(|pl| pl.id == pl_id_owned)
-                    .map(|pl| pl.tracks.clone())
-                    .unwrap_or_default();
+                    .map(|pl| (pl.name.clone(), pl.tracks.clone()))
+                    .unwrap_or_else(|| ("歌单".to_string(), Vec::new()));
                 let play_all = tracks.clone();
                 let del_id = pl_id_owned.clone();
+                let del_name = pl_name.clone();
+                let track_count = tracks.len();
                 container = container
                     .child(
                         h_flex()
@@ -2325,8 +3244,12 @@ impl LxPureApp {
                                             this.play_tracks(play_all.clone(), 0, window, cx);
                                         }
                                     }))
-                                    .child(Icon::new(IconName::Play).size(px(13.)).text_color(rgb(0x04141F)))
-                                    .child(format!("播放全部 ({})", tracks.len())),
+                                    .child(
+                                        Icon::new(IconName::Play)
+                                            .size(px(13.))
+                                            .text_color(rgb(0x04141F)),
+                                    )
+                                    .child(format!("播放全部 ({track_count})")),
                             )
                             .child(
                                 div()
@@ -2342,21 +3265,30 @@ impl LxPureApp {
                                     .text_size(px(12.))
                                     .text_color(p.danger)
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.library.delete_playlist(&del_id);
-                                        this.save_library();
-                                        this.destination = Destination::Library;
-                                        this.status_toast = Some("已删除歌单".to_string());
-                                        cx.notify();
+                                        this.request_confirm(
+                                            "删除歌单",
+                                            format!(
+                                                "确定删除歌单「{del_name}」吗？歌单内的 {track_count} 首曲目记录将被移除，此操作无法撤销。"
+                                            ),
+                                            "确认删除",
+                                            ConfirmAction::DeletePlaylist {
+                                                id: del_id.clone(),
+                                                name: del_name.clone(),
+                                            },
+                                            cx,
+                                        );
                                     }))
                                     .child("删除歌单"),
                             ),
                     )
                     .child(self.render_track_table(
                         p,
+                        "pl",
                         tracks,
                         Some(pl_id_owned),
                         "该歌单暂无歌曲",
-                        "在本地音乐或收藏列表中点击歌曲右侧 + 即可加入歌单",
+                        "在任意列表点击歌曲右侧的「加到歌单」图标或右键菜单即可加入",
+                        window,
                         cx,
                     ));
             }
@@ -2364,13 +3296,13 @@ impl LxPureApp {
                 container = container.child(self.render_sources_page(p, cx));
             }
             Destination::Search => {
-                container = container.child(self.render_search_page(p, cx));
+                container = container.child(self.render_search_page(p, window, cx));
             }
             Destination::Discover => {
-                container = container.child(self.render_discover_page(p, cx));
+                container = container.child(self.render_discover_page(p, window, cx));
             }
             Destination::Downloads => {
-                container = container.child(self.render_downloads_page(p, cx));
+                container = container.child(self.render_downloads_page(p, window, cx));
             }
             Destination::KaraokePlaylist => {
                 container = container.child(self.render_karaoke_playlist_page(p, cx));
@@ -2384,56 +3316,9 @@ impl LxPureApp {
     }
 
     fn render_queue_drawer(&self, p: LxPalette, cx: &mut Context<Self>) -> impl IntoElement {
-        let queue = self.playback.queue().to_vec();
-        let cur_idx = self.snapshot.current_index;
-        let mut list = v_flex().gap(px(4.));
-        for (idx, track) in queue.iter().enumerate() {
-            let active = cur_idx == Some(idx);
-            let q_clone = queue.clone();
-            let row_id = SharedString::from(format!("queue-item-{idx}"));
-            list = list.child(
-                h_flex()
-                    .id(row_id)
-                    .w_full()
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(10.))
-                    .cursor_pointer()
-                    .items_center()
-                    .gap(px(10.))
-                    .when(active, |el| el.bg(p.accent_soft).border_1().border_color(p.accent_border))
-                    .when(!active, |el| el.hover(move |s| s.bg(p.surface_hover)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.play_tracks(q_clone.clone(), idx, window, cx);
-                    }))
-                    .child(render_cover_art(track.cover_path.as_deref(), 34., 7.))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(1.))
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if active { p.accent } else { p.text_primary })
-                                    .child(track.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(p.text_secondary)
-                                    .child(track.artist.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(p.text_tertiary)
-                            .child(track.formatted_duration()),
-                    ),
-            );
-        }
+        let queue_arc = Arc::new(self.playback.queue().to_vec());
+        let queue_len = queue_arc.len();
+        let scroll_handle = self.queue_list_scroll.clone();
 
         v_flex()
             .w(px(300.))
@@ -2453,7 +3338,7 @@ impl LxPureApp {
                             .text_size(px(14.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
-                            .child(format!("播放队列 ({})", queue.len())),
+                            .child(format!("播放队列 ({queue_len})")),
                     )
                     .child(
                         div()
@@ -2469,26 +3354,106 @@ impl LxPureApp {
                                 this.queue_drawer_open = false;
                                 cx.notify();
                             }))
-                            .child(Icon::new(IconName::X).size(px(14.)).text_color(p.text_secondary)),
+                            .child(
+                                Icon::new(IconName::X)
+                                    .size(px(14.))
+                                    .text_color(p.text_secondary),
+                            ),
                     ),
             )
-            .child(
+            .child(if queue_len == 0 {
                 div()
-                    .id("queue-drawer-scroll")
                     .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(if queue.is_empty() {
-                        div()
-                            .py(px(24.))
-                            .text_size(px(12.5))
-                            .text_color(p.text_tertiary)
-                            .child("当前队列为空")
-                            .into_any_element()
-                    } else {
-                        list.into_any_element()
+                    .py(px(24.))
+                    .text_size(px(12.5))
+                    .text_color(p.text_tertiary)
+                    .child("当前队列为空")
+                    .into_any_element()
+            } else {
+                uniform_list(
+                    "queue-drawer-uniform",
+                    queue_len,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                        let end = range.end.min(queue_arc.len());
+                        let start = range.start.min(end);
+                        this.ensure_visible_covers(&queue_arc[start..end], cx);
+                        let cur_idx = this.snapshot.current_index;
+                        let mut out = Vec::with_capacity(end - start);
+                        for idx in start..end {
+                            let track = &queue_arc[idx];
+                            let active = cur_idx == Some(idx);
+                            let q_arc = Arc::clone(&queue_arc);
+                            let cover = this.resolved_cover_for(track);
+                            out.push(
+                                h_flex()
+                                    .id(SharedString::from(format!("queue-item-{idx}")))
+                                    .w_full()
+                                    .h(px(52.))
+                                    .px(px(10.))
+                                    .py(px(6.))
+                                    .rounded(px(10.))
+                                    .cursor_pointer()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .when(active, |el| {
+                                        el.bg(p.accent_soft)
+                                            .border_1()
+                                            .border_color(p.accent_border)
+                                    })
+                                    .when(!active, |el| el.hover(move |s| s.bg(p.surface_hover)))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.play_tracks((*q_arc).clone(), idx, window, cx);
+                                    }))
+                                    .child(render_cover_art(cover.as_deref(), 34., 7.))
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .gap(px(1.))
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .truncate()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(if active {
+                                                        p.accent
+                                                    } else {
+                                                        p.text_primary
+                                                    })
+                                                    .child(track.title.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .truncate()
+                                                    .text_size(px(11.))
+                                                    .text_color(p.text_secondary)
+                                                    .child(track.artist.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(11.))
+                                            .text_color(p.text_tertiary)
+                                            .child(track.formatted_duration()),
+                                    ),
+                            );
+                        }
+                        out
                     }),
-            )
+                )
+                .track_scroll(&scroll_handle)
+                .flex_1()
+                .size_full()
+                .into_any_element()
+            })
     }
 
     fn render_player_bar(&self, p: LxPalette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2500,91 +3465,137 @@ impl LxPureApp {
             .unwrap_or_else(|| "轻雪音乐 · 就绪".to_string());
         let artist_str = track
             .map(|t| t.artist.clone())
-            .unwrap_or_else(|| "点击本地音乐开始无隙播放".to_string());
-        let cover = track.and_then(|t| t.cover_path.as_deref());
+            .unwrap_or_else(|| "点击任意歌曲开始无隙播放".to_string());
+        let cover = track.and_then(|t| self.resolved_cover_for(t));
+        let track_for_pl = track.cloned();
 
         h_flex()
             .w_full()
-            .h(px(78.))
+            .h(px(76.))
             .flex_shrink_0()
-            .px(px(20.))
+            .px(px(18.))
             .bg(p.player_bar)
             .border_t_1()
             .border_color(p.hairline_strong)
             .items_center()
             .justify_between()
-            .gap(px(16.))
+            .gap(px(14.))
             .child(
-                // Left: clickable artwork + title/artist + favorite
+                // Left: clickable artwork + title/artist + favorite + add-to-playlist
                 h_flex()
-                    .w(px(270.))
+                    .flex_1()
+                    .min_w_0()
+                    .max_w(px(300.))
                     .items_center()
-                    .gap(px(12.))
+                    .gap(px(10.))
                     .child(
                         div()
                             .id("player-bar-cover")
+                            .flex_shrink_0()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
                                 this.full_player_open = true;
                                 cx.notify();
                             }))
-                            .child(render_cover_art(cover, 50., 11.)),
+                            .child(render_cover_art(cover.as_deref(), 48., 10.)),
                     )
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
                             .gap(px(2.))
                             .child(
                                 div()
-                                    .text_size(px(13.5))
+                                    .w_full()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .truncate()
+                                    .text_size(px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_primary)
                                     .child(title_str),
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .w_full()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .truncate()
+                                    .text_size(px(11.5))
                                     .text_color(p.text_secondary)
                                     .child(artist_str),
                             ),
                     )
                     .child(
-                        div()
-                            .id("player-fav")
-                            .cursor_pointer()
-                            .size(px(32.))
-                            .rounded(px(99.))
-                            .hover(move |s| s.bg(p.surface_hover))
-                            .flex()
+                        h_flex()
+                            .flex_shrink_0()
                             .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_current_favorite(cx);
-                            }))
+                            .gap(px(2.))
                             .child(
-                                Icon::new(IconName::Heart)
-                                    .size(px(16.))
-                                    .text_color(if is_fav { p.danger } else { p.text_tertiary }),
-                            ),
+                                div()
+                                    .id("player-fav")
+                                    .cursor_pointer()
+                                    .size(px(30.))
+                                    .rounded(px(99.))
+                                    .hover(move |s| s.bg(p.surface_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_current_favorite(cx);
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::Heart)
+                                            .size(px(15.5))
+                                            .text_color(if is_fav {
+                                                p.danger
+                                            } else {
+                                                p.text_tertiary
+                                            }),
+                                    ),
+                            )
+                            .when_some(track_for_pl, |el, t| {
+                                el.child(
+                                    div()
+                                        .id("player-add-pl")
+                                        .cursor_pointer()
+                                        .size(px(30.))
+                                        .rounded(px(99.))
+                                        .hover(move |s| s.bg(p.surface_hover))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_playlist_picker(vec![t.clone()], cx);
+                                        }))
+                                        .child(
+                                            Icon::new(IconName::ListPlus)
+                                                .size(px(15.5))
+                                                .text_color(p.text_secondary),
+                                        ),
+                                )
+                            }),
                     ),
             )
             .child(
                 // Center: transport controls + draggable Slider scrub bar
                 v_flex()
                     .flex_1()
-                    .max_w(px(480.))
+                    .min_w_0()
+                    .max_w(px(460.))
                     .items_center()
-                    .gap(px(5.))
+                    .gap(px(4.))
                     .child(
                         h_flex()
                             .items_center()
-                            .gap(px(14.))
+                            .gap(px(12.))
                             .child(
                                 div()
                                     .id("player-mode")
                                     .cursor_pointer()
-                                    .size(px(30.))
+                                    .size(px(28.))
                                     .rounded(px(99.))
                                     .hover(move |s| s.bg(p.surface_hover))
                                     .flex()
@@ -2603,7 +3614,7 @@ impl LxPureApp {
                                 div()
                                     .id("player-prev")
                                     .cursor_pointer()
-                                    .size(px(32.))
+                                    .size(px(30.))
                                     .rounded(px(99.))
                                     .hover(move |s| s.bg(p.surface_hover))
                                     .flex()
@@ -2612,13 +3623,17 @@ impl LxPureApp {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.play_prev(window, cx);
                                     }))
-                                    .child(Icon::new(IconName::SkipBack).size(px(17.)).text_color(p.text_primary)),
+                                    .child(
+                                        Icon::new(IconName::SkipBack)
+                                            .size(px(16.5))
+                                            .text_color(p.text_primary),
+                                    ),
                             )
                             .child(
                                 div()
                                     .id("player-play-pause")
                                     .cursor_pointer()
-                                    .size(px(38.))
+                                    .size(px(36.))
                                     .rounded(px(99.))
                                     .bg(p.text_primary)
                                     .flex()
@@ -2633,7 +3648,7 @@ impl LxPureApp {
                                         } else {
                                             IconName::Play
                                         })
-                                        .size(px(17.))
+                                        .size(px(16.5))
                                         .text_color(p.background),
                                     ),
                             )
@@ -2641,7 +3656,7 @@ impl LxPureApp {
                                 div()
                                     .id("player-next")
                                     .cursor_pointer()
-                                    .size(px(32.))
+                                    .size(px(30.))
                                     .rounded(px(99.))
                                     .hover(move |s| s.bg(p.surface_hover))
                                     .flex()
@@ -2650,14 +3665,18 @@ impl LxPureApp {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.play_next(window, cx);
                                     }))
-                                    .child(Icon::new(IconName::SkipForward).size(px(17.)).text_color(p.text_primary)),
+                                    .child(
+                                        Icon::new(IconName::SkipForward)
+                                            .size(px(16.5))
+                                            .text_color(p.text_primary),
+                                    ),
                             )
                             .child(
                                 div()
                                     .id("player-karaoke-btn")
                                     .cursor_pointer()
                                     .px(px(9.))
-                                    .py(px(4.))
+                                    .py(px(3.5))
                                     .rounded(px(99.))
                                     .bg(p.accent_soft)
                                     .border_1()
@@ -2669,10 +3688,14 @@ impl LxPureApp {
                                         this.destination = Destination::KaraokePlaylist;
                                         cx.notify();
                                     }))
-                                    .child(Icon::new(IconName::MicVocal).size(px(13.)).text_color(p.accent))
+                                    .child(
+                                        Icon::new(IconName::MicVocal)
+                                            .size(px(12.5))
+                                            .text_color(p.accent),
+                                    )
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(px(11.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(p.accent)
                                             .child("K歌"),
@@ -2683,18 +3706,20 @@ impl LxPureApp {
                         h_flex()
                             .w_full()
                             .items_center()
-                            .gap(px(10.))
+                            .gap(px(8.))
                             .child(
                                 div()
-                                    .w(px(36.))
+                                    .w(px(34.))
+                                    .flex_shrink_0()
                                     .text_size(px(11.))
                                     .text_color(p.text_tertiary)
                                     .child(Track::format_duration(self.snapshot.position_ms)),
                             )
-                            .child(div().flex_1().child(Slider::new(&self.seek_slider)))
+                            .child(div().flex_1().min_w_0().child(Slider::new(&self.seek_slider)))
                             .child(
                                 div()
-                                    .w(px(36.))
+                                    .w(px(34.))
+                                    .flex_shrink_0()
                                     .text_size(px(11.))
                                     .text_color(p.text_tertiary)
                                     .child(Track::format_duration(self.snapshot.duration_ms)),
@@ -2702,12 +3727,12 @@ impl LxPureApp {
                     ),
             )
             .child(
-                // Right: queue drawer + mute + draggable volume slider + fullscreen player
+                // Right: queue drawer + mute + volume slider + fullscreen player
                 h_flex()
-                    .w(px(260.))
+                    .flex_shrink_0()
                     .items_center()
                     .justify_end()
-                    .gap(px(8.))
+                    .gap(px(6.))
                     .child(
                         div()
                             .id("player-queue-toggle")
@@ -2755,10 +3780,10 @@ impl LxPureApp {
                                 .text_color(p.text_secondary),
                             ),
                     )
-                    .child(div().w(px(80.)).child(Slider::new(&self.volume_slider)))
+                    .child(div().w(px(74.)).child(Slider::new(&self.volume_slider)))
                     .child(
                         div()
-                            .w(px(32.))
+                            .w(px(30.))
                             .text_size(px(11.))
                             .text_color(p.text_tertiary)
                             .child(vol_pct),
@@ -2774,36 +3799,612 @@ impl LxPureApp {
                             .items_center()
                             .justify_center()
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
                                 this.full_player_open = true;
                                 cx.notify();
                             }))
-                            .child(Icon::new(IconName::Maximize2).size(px(14.)).text_color(p.text_secondary)),
+                            .child(
+                                Icon::new(IconName::Maximize2)
+                                    .size(px(14.))
+                                    .text_color(p.text_secondary),
+                            ),
                     ),
             )
+    }
+
+    fn render_context_menu(
+        &self,
+        p: LxPalette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let menu = self.context_menu.as_ref()?.clone();
+        let vp = window.viewport_size();
+        let vp_w = f32::from(vp.width).max(320.0);
+        let vp_h = f32::from(vp.height).max(360.0);
+        let left = menu.x.min(vp_w - 224.0).max(8.0);
+        let top = menu.y.min(vp_h - 330.0).max(40.0);
+
+        let is_fav = self.library.is_favorite(&menu.track.id);
+        let in_kpl = self.is_in_karaoke_playlist(&menu.track);
+        let is_online = menu.track.source != MusicSource::Local;
+        let preferred_dl = self.download_quality;
+
+        let t_play = menu.list.clone();
+        let idx_play = menu.index;
+        let t_pl = menu.track.clone();
+        let t_fav = menu.track.clone();
+        let t_dl = menu.track.clone();
+        let t_multi_id = menu.track.id.clone();
+        let t_k = menu.track.clone();
+        let t_kpl = menu.track.clone();
+        let t_rm_id = menu.track.id.clone();
+        let t_rm_title = menu.track.title.clone();
+        let t_dl_del_id = menu.track.id.clone();
+        let t_dl_del_title = menu.track.title.clone();
+
+        let item_row = |id: &'static str, icon: IconName, label: String, danger: bool| {
+            h_flex()
+                .id(id)
+                .w_full()
+                .px(px(10.))
+                .py(px(7.))
+                .rounded(px(8.))
+                .cursor_pointer()
+                .items_center()
+                .gap(px(9.))
+                .hover(move |s| {
+                    s.bg(if danger {
+                        rgba(0xE11D481E).into()
+                    } else {
+                        p.surface_hover
+                    })
+                })
+                .child(Icon::new(icon).size(px(14.)).text_color(if danger {
+                    p.danger
+                } else {
+                    p.text_secondary
+                }))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(if danger { p.danger } else { p.text_primary })
+                        .child(label),
+                )
+        };
+
+        Some(
+            div()
+                .id("ctx-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _, _, cx| {
+                        this.context_menu = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    v_flex()
+                        .id("ctx-menu-panel")
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .w(px(210.))
+                        .p(px(6.))
+                        .rounded(px(12.))
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(p.hairline_strong)
+                        .shadow_lg()
+                        .gap(px(2.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            item_row("ctx-play", IconName::Play, "立即播放".into(), false)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.context_menu = None;
+                                    this.play_tracks((*t_play).clone(), idx_play, window, cx);
+                                })),
+                        )
+                        .child(
+                            item_row(
+                                "ctx-add-pl",
+                                IconName::ListPlus,
+                                "添加到歌单…".into(),
+                                false,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_playlist_picker(vec![t_pl.clone()], cx);
+                            })),
+                        )
+                        .child(
+                            item_row(
+                                "ctx-fav",
+                                IconName::Heart,
+                                if is_fav {
+                                    "取消喜欢".into()
+                                } else {
+                                    "添加到我喜欢的".into()
+                                },
+                                false,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.toggle_track_favorite(&t_fav, cx);
+                            })),
+                        )
+                        .when(is_online && !menu.is_download_item, |el| {
+                            el.child(
+                                item_row("ctx-dl", IconName::Download, "离线下载".into(), false)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.context_menu = None;
+                                        this.enqueue_batch_downloads(
+                                            vec![t_dl.clone()],
+                                            preferred_dl,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
+                        .child(
+                            item_row(
+                                "ctx-multi",
+                                IconName::ListChecks,
+                                "进入多选 / 批量操作".into(),
+                                false,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.multi_select_mode = true;
+                                this.selected_track_ids.insert(t_multi_id.clone());
+                                cx.notify();
+                            })),
+                        )
+                        .child(div().h(px(1.)).my(px(3.)).bg(p.hairline))
+                        .child(
+                            item_row("ctx-karaoke", IconName::MicVocal, "卡拉 OK 演唱".into(), false)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    this.open_karaoke_for_track(t_k.clone(), cx);
+                                })),
+                        )
+                        .child(
+                            item_row(
+                                "ctx-kpl",
+                                IconName::Plus,
+                                if in_kpl {
+                                    "移出 K 歌歌单".into()
+                                } else {
+                                    "加入 K 歌歌单".into()
+                                },
+                                false,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.toggle_karaoke_playlist_track(&t_kpl, cx);
+                            })),
+                        )
+                        .when_some(menu.playlist_id, |el, pl_id| {
+                            el.child(div().h(px(1.)).my(px(3.)).bg(p.hairline)).child(
+                                item_row("ctx-rm-pl", IconName::X, "从当前歌单移出".into(), true)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.request_confirm(
+                                            "移出歌单",
+                                            format!("确定将「{t_rm_title}」从当前歌单移出吗？"),
+                                            "确认移出",
+                                            ConfirmAction::RemovePlaylistTracks {
+                                                playlist_id: pl_id.clone(),
+                                                track_ids: vec![t_rm_id.clone()],
+                                            },
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
+                        .when(menu.is_download_item, |el| {
+                            el.child(div().h(px(1.)).my(px(3.)).bg(p.hairline)).child(
+                                item_row("ctx-rm-dl", IconName::X, "删除离线文件".into(), true)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.request_confirm(
+                                            "删除离线文件",
+                                            format!(
+                                                "确定永久删除「{t_dl_del_title}」的本地离线音频文件吗？此操作无法撤销。"
+                                            ),
+                                            "确认删除",
+                                            ConfirmAction::DeleteDownloads {
+                                                track_ids: vec![t_dl_del_id.clone()],
+                                            },
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_playlist_picker_modal(
+        &self,
+        p: LxPalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let tracks = self.playlist_picker_tracks.as_ref()?;
+        let heading = if tracks.len() == 1 {
+            format!("添加到歌单 · {}", tracks[0].title)
+        } else {
+            format!("批量添加 {} 首歌曲到歌单", tracks.len())
+        };
+
+        let mut list = v_flex().gap(px(6.));
+        for pl in &self.library.playlists {
+            let pl_id = pl.id.clone();
+            let pl_name = pl.name.clone();
+            let count = pl.tracks.len();
+            list = list.child(
+                h_flex()
+                    .id(SharedString::from(format!("modal-pick-pl-{pl_id}")))
+                    .w_full()
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(11.))
+                    .bg(p.surface_elevated)
+                    .border_1()
+                    .border_color(p.hairline)
+                    .cursor_pointer()
+                    .hover(move |s| s.border_color(p.accent_border))
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.add_picker_tracks_to_playlist(&pl_id, &pl_name, cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .size(px(30.))
+                                    .rounded(px(8.))
+                                    .bg(p.accent_soft)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::new(IconName::ListMusic)
+                                            .size(px(14.))
+                                            .text_color(p.accent),
+                                    ),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .truncate()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_primary)
+                                            .child(pl.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(p.text_tertiary)
+                                            .child(format!("{count} 首歌曲")),
+                                    ),
+                            ),
+                    )
+                    .child(Icon::new(IconName::Plus).size(px(14.)).text_color(p.accent)),
+            );
+        }
+
+        Some(
+            div()
+                .id("playlist-picker-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x00000078))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.playlist_picker_tracks = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    v_flex()
+                        .id("playlist-picker-dialog")
+                        .w(px(420.))
+                        .max_h(px(520.))
+                        .p(px(20.))
+                        .rounded(px(18.))
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(p.hairline_strong)
+                        .shadow_lg()
+                        .gap(px(14.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .truncate()
+                                        .text_size(px(15.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(p.text_primary)
+                                        .child(heading),
+                                )
+                                .child(
+                                    div()
+                                        .id("playlist-picker-close")
+                                        .cursor_pointer()
+                                        .size(px(28.))
+                                        .rounded(px(99.))
+                                        .hover(move |s| s.bg(p.surface_hover))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.playlist_picker_tracks = None;
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            Icon::new(IconName::X)
+                                                .size(px(14.))
+                                                .text_color(p.text_secondary),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&self.picker_new_playlist_input)),
+                                )
+                                .child(
+                                    div()
+                                        .id("picker-create-and-add")
+                                        .flex_shrink_0()
+                                        .cursor_pointer()
+                                        .px(px(12.))
+                                        .py(px(7.))
+                                        .rounded(px(10.))
+                                        .bg(p.accent)
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0x04141F))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.create_playlist_and_add_picker_tracks(window, cx);
+                                        }))
+                                        .child("新建并加入"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("playlist-picker-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .max_h(px(300.))
+                                .overflow_y_scroll()
+                                .child(if self.library.playlists.is_empty() {
+                                    div()
+                                        .py(px(24.))
+                                        .text_size(px(12.5))
+                                        .text_color(p.text_tertiary)
+                                        .child("还没有自建歌单，请在上方输入名称直接新建并加入")
+                                        .into_any_element()
+                                } else {
+                                    list.into_any_element()
+                                }),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_confirm_modal(
+        &self,
+        p: LxPalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let dialog = self.confirm_dialog.as_ref()?;
+        Some(
+            div()
+                .id("confirm-modal-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x00000080))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.confirm_dialog = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    v_flex()
+                        .id("confirm-modal-card")
+                        .w(px(390.))
+                        .p(px(22.))
+                        .rounded(px(18.))
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(p.hairline_strong)
+                        .shadow_lg()
+                        .gap(px(14.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .size(px(32.))
+                                        .rounded(px(99.))
+                                        .bg(rgba(0xE11D481F))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            Icon::new(IconName::CircleAlert)
+                                                .size(px(17.))
+                                                .text_color(p.danger),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(16.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(p.text_primary)
+                                        .child(dialog.title.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(p.text_secondary)
+                                .child(dialog.message.clone()),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_end()
+                                .gap(px(8.))
+                                .pt(px(4.))
+                                .child(
+                                    div()
+                                        .id("confirm-modal-cancel")
+                                        .cursor_pointer()
+                                        .px(px(15.))
+                                        .py(px(7.))
+                                        .rounded(px(99.))
+                                        .bg(p.surface_elevated)
+                                        .border_1()
+                                        .border_color(p.hairline)
+                                        .hover(move |s| s.bg(p.surface_hover))
+                                        .text_size(px(12.5))
+                                        .text_color(p.text_primary)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirm_dialog = None;
+                                            cx.notify();
+                                        }))
+                                        .child("取消"),
+                                )
+                                .child(
+                                    div()
+                                        .id("confirm-modal-ok")
+                                        .cursor_pointer()
+                                        .px(px(16.))
+                                        .py(px(7.))
+                                        .rounded(px(99.))
+                                        .bg(p.danger)
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xFFFFFF))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.execute_confirm_action(cx);
+                                        }))
+                                        .child(dialog.confirm_label.clone()),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_floating_toast(&self, p: LxPalette) -> Option<AnyElement> {
+        let msg = self.status_toast.as_ref()?;
+        Some(
+            div()
+                .absolute()
+                .right(px(20.))
+                .bottom(px(90.))
+                .max_w(px(420.))
+                .px(px(14.))
+                .py(px(8.))
+                .rounded(px(12.))
+                .bg(p.surface_elevated)
+                .border_1()
+                .border_color(p.accent_border)
+                .shadow_md()
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text_primary)
+                .child(msg.clone())
+                .into_any_element(),
+        )
     }
 }
 
 impl Render for LxPureApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
-        v_flex()
+        let show_standard_titlebar = !self.full_player_open;
+        let root = v_flex()
+            .relative()
             .track_focus(&self.hotkey_focus)
             .on_key_down(cx.listener(Self::on_window_key_down))
             .size_full()
             .bg(p.background)
             .text_color(p.text_primary)
             .font_family("Microsoft YaHei UI")
-            .child(self.render_title_bar(p, cx))
+            .when(show_standard_titlebar, |el| {
+                el.child(self.render_title_bar(p, cx))
+            })
             .child(if self.karaoke_room.open {
-                self.schedule_karaoke_frame(_window, cx);
+                self.schedule_karaoke_frame(window, cx);
                 self.render_karaoke_room(p, cx)
             } else if self.full_player_open {
                 h_flex()
                     .flex_1()
                     .w_full()
                     .min_h_0()
-                    .child(render_full_player(self, cx))
-                    .when(self.queue_drawer_open, |el| el.child(self.render_queue_drawer(p, cx)))
+                    .child(render_full_player(self, window, cx))
+                    .when(self.queue_drawer_open, |el| {
+                        el.child(self.render_queue_drawer(p, cx))
+                    })
                     .into_any_element()
             } else {
                 v_flex()
@@ -2816,11 +4417,27 @@ impl Render for LxPureApp {
                             .w_full()
                             .min_h_0()
                             .child(self.render_sidebar(p, cx))
-                            .child(self.render_content(p, cx))
-                            .when(self.queue_drawer_open, |el| el.child(self.render_queue_drawer(p, cx))),
+                            .child(self.render_content(p, window, cx))
+                            .when(self.queue_drawer_open, |el| {
+                                el.child(self.render_queue_drawer(p, cx))
+                            }),
                     )
                     .child(self.render_player_bar(p, cx))
                     .into_any_element()
             })
+            .when_some(self.render_floating_toast(p), |el, toast| el.child(toast))
+            .when_some(self.render_context_menu(p, window, cx), |el, menu| {
+                el.child(menu)
+            })
+            .when_some(self.render_playlist_picker_modal(p, cx), |el, modal| {
+                el.child(modal)
+            })
+            .when_some(self.render_confirm_modal(p, cx), |el, modal| {
+                el.child(modal)
+            });
+
+        image_cache(self.cover_image_cache.clone())
+            .size_full()
+            .child(root)
     }
 }

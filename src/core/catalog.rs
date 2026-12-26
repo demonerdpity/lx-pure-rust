@@ -61,15 +61,14 @@ fn share_client() -> Result<&'static reqwest::blocking::Client> {
     Ok(CLIENT.get_or_init(|| built))
 }
 
-fn pace_host(host: &str) {
-    const MIN_INTERVAL: Duration = Duration::from_millis(300);
+fn pace_host_with(host: &str, min_interval: Duration) {
     static HOST_GATES: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
     let gates = HOST_GATES.get_or_init(|| Mutex::new(HashMap::new()));
     let now = Instant::now();
     let scheduled = {
         let mut guard = gates.lock().unwrap_or_else(|err| err.into_inner());
         let scheduled = match guard.get(host) {
-            Some(last) if now.duration_since(*last) < MIN_INTERVAL => *last + MIN_INTERVAL,
+            Some(last) if now.duration_since(*last) < min_interval => *last + min_interval,
             _ => now,
         };
         guard.insert(host.to_string(), scheduled);
@@ -81,6 +80,14 @@ fn pace_host(host: &str) {
     }
 }
 
+fn pace_host(host: &str) {
+    pace_host_with(host, Duration::from_millis(300));
+}
+
+fn pace_media_host(host: &str) {
+    pace_host_with(host, Duration::from_millis(45));
+}
+
 fn referer_for_host(host: &str) -> Option<&'static str> {
     if host.ends_with("qq.com") || host.ends_with("gtimg.cn") {
         Some("https://y.qq.com/")
@@ -88,7 +95,7 @@ fn referer_for_host(host: &str) -> Option<&'static str> {
         Some("https://www.kuwo.cn/")
     } else if host.ends_with("kugou.com") {
         Some("https://www.kugou.com/")
-    } else if host == "music.163.com" {
+    } else if host == "music.163.com" || host.ends_with("music.126.net") {
         Some("https://music.163.com/")
     } else {
         None
@@ -173,16 +180,19 @@ fn download_media_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
         matches!(parsed.scheme(), "http" | "https"),
         "unsupported media URL scheme"
     );
-    if let Some(host) = parsed.host_str() {
-        pace_host(host);
+    let host = parsed.host_str().map(str::to_string);
+    if let Some(h) = host.as_deref() {
+        pace_media_host(h);
     }
     let client = http_client()?;
-    let response = client
+    let mut req = client
         .get(parsed)
         .header("User-Agent", DESKTOP_BROWSER_UA)
-        .header("Accept", "image/*,*/*;q=0.8")
-        .send()
-        .context("media request failed")?;
+        .header("Accept", "image/*,*/*;q=0.8");
+    if let Some(referer) = host.as_deref().and_then(referer_for_host) {
+        req = req.header("Referer", referer);
+    }
+    let response = req.send().context("media request failed")?;
     let status = response.status();
     ensure!(
         status.is_success(),
@@ -3317,6 +3327,18 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+pub fn cached_cover_path_if_exists(url: &str, covers_dir: &Path) -> Option<String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return None;
+    }
+    let hash = format!("{:016x}", fnv1a_64(url.as_bytes()));
+    let target = covers_dir.join(format!("{hash}.jpg"));
+    target
+        .is_file()
+        .then(|| target.to_string_lossy().into_owned())
 }
 
 pub fn ensure_cached_cover(url: &str, covers_dir: &Path) -> Option<String> {
