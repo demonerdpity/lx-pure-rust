@@ -272,6 +272,8 @@ pub enum SystemCommand {
     Previous,
     Next,
     SeekMs(u64),
+    ToggleDesktopLyrics,
+    UnlockDesktopLyrics,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -795,6 +797,8 @@ fn show_tray_menu(hwnd: HWND, tx: &Sender<SystemCommand>) {
     const MENU_TOGGLE: u32 = 1;
     const MENU_PREVIOUS: u32 = 2;
     const MENU_NEXT: u32 = 3;
+    const MENU_DESKTOP_LYRICS: u32 = 6;
+    const MENU_UNLOCK_LYRICS: u32 = 7;
     const MENU_SHOW: u32 = 4;
     const MENU_QUIT: u32 = 5;
 
@@ -805,6 +809,9 @@ fn show_tray_menu(hwnd: HWND, tx: &Sender<SystemCommand>) {
     append_menu(menu, MENU_TOGGLE, "播放 / 暂停");
     append_menu(menu, MENU_PREVIOUS, "上一首");
     append_menu(menu, MENU_NEXT, "下一首");
+    unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null()) };
+    append_menu(menu, MENU_DESKTOP_LYRICS, "显示 / 隐藏桌面歌词");
+    append_menu(menu, MENU_UNLOCK_LYRICS, "解锁桌面歌词穿透");
     unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null()) };
     append_menu(menu, MENU_SHOW, "显示轻雪音乐");
     append_menu(menu, MENU_QUIT, "退出轻雪音乐");
@@ -831,6 +838,8 @@ fn show_tray_menu(hwnd: HWND, tx: &Sender<SystemCommand>) {
         MENU_TOGGLE => SystemCommand::TogglePlayPause,
         MENU_PREVIOUS => SystemCommand::Previous,
         MENU_NEXT => SystemCommand::Next,
+        MENU_DESKTOP_LYRICS => SystemCommand::ToggleDesktopLyrics,
+        MENU_UNLOCK_LYRICS => SystemCommand::UnlockDesktopLyrics,
         MENU_SHOW => SystemCommand::ShowWindow,
         MENU_QUIT => SystemCommand::QuitApp,
         _ => return,

@@ -74,12 +74,7 @@ impl PlaybackController {
     /// Replaces the queue and starts playing at `start_index` (clamped to the queue).
     pub fn play_queue(&mut self, queue: Vec<Track>, start_index: usize) -> Option<Track> {
         if queue.is_empty() {
-            self.queue.clear();
-            self.current_index = None;
-            self.queued_next = None;
-            self.is_playing = false;
-            self.duration_ms = 0;
-            self.last_position_ms = 0;
+            self.clear_queue();
             return None;
         }
         let index = start_index.min(queue.len() - 1);
@@ -88,6 +83,29 @@ impl PlaybackController {
         self.queued_next = None;
         self.last_position_ms = 0;
         self.open_and_play(index)
+    }
+
+    pub fn pause(&mut self) {
+        if self.is_playing {
+            if let Some(player) = self.player.as_mut() {
+                player.pause();
+            }
+            self.is_playing = false;
+        }
+    }
+
+    pub fn clear_queue(&mut self) {
+        if let Some(player) = self.player.as_mut() {
+            player.pause();
+            player.unload();
+        }
+        self.queue.clear();
+        self.current_index = None;
+        self.queued_next = None;
+        self.pending_online_index = None;
+        self.is_playing = false;
+        self.duration_ms = 0;
+        self.last_position_ms = 0;
     }
 
     /// Returns `true` when playback is running afterwards.

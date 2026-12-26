@@ -1,6 +1,6 @@
 [package]
 name = "lx-pure-rust"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "LX Pure Music Desktop — Native Rust + GPUI Edition"
 
@@ -37,6 +37,7 @@ sha2 = "0.10"
 tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",
     "Win32_UI_Input_KeyboardAndMouse",

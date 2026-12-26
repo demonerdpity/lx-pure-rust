@@ -105,6 +105,68 @@ pub fn load_sidecar_lrc(audio_path: &Path) -> Option<ParsedLyrics> {
     (!parsed.is_empty()).then_some(parsed)
 }
 
+/// Extracts song production credits (作词/作曲/编曲/制作人/混音/录音等) from leading lyric lines.
+pub fn extract_lyric_credits(lines: &[LyricLine]) -> Vec<(String, String)> {
+    const KNOWN_KEYS: [&str; 16] = [
+        "作词", "词", "作曲", "曲", "编曲", "制作人", "制作", "监制",
+        "混音", "母带", "录音", "和声", "吉他", "贝斯", "鼓", "出品",
+    ];
+    let mut out = Vec::new();
+    for line in lines.iter().take(18) {
+        let trimmed = line.text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let split = trimmed
+            .split_once('：')
+            .or_else(|| trimmed.split_once(':'));
+        let Some((raw_k, raw_v)) = split else {
+            continue;
+        };
+        let k = raw_k.trim();
+        let v = raw_v.trim();
+        if k.is_empty() || v.is_empty() || k.chars().count() > 10 || v.chars().count() > 80 {
+            continue;
+        }
+        if KNOWN_KEYS.iter().any(|known| k.contains(known)) {
+            if !out.iter().any(|(ek, _): &(String, String)| ek == k) {
+                out.push((k.to_string(), v.to_string()));
+            }
+        }
+        if out.len() >= 10 {
+            break;
+        }
+    }
+    out
+}
+
+/// Splits multi-artist strings (e.g. `"陈奕迅 / 王菲"`, `"周杰伦、费玉清"`, `"A & B"`) into unique artists.
+pub fn split_artists(raw: &str) -> Vec<String> {
+    let normalized = raw
+        .replace(" feat. ", "/")
+        .replace(" Feat. ", "/")
+        .replace(" ft. ", "/")
+        .replace(" Ft. ", "/")
+        .replace('、', "/")
+        .replace('／', "/")
+        .replace('；', "/")
+        .replace(';', "/")
+        .replace(" & ", "/")
+        .replace(" x ", "/")
+        .replace(" X ", "/");
+    let mut out = Vec::new();
+    for part in normalized.split('/') {
+        let name = part.trim();
+        if !name.is_empty() && !out.iter().any(|existing: &String| existing == name) {
+            out.push(name.to_string());
+        }
+    }
+    if out.is_empty() && !raw.trim().is_empty() {
+        out.push(raw.trim().to_string());
+    }
+    out
+}
+
 fn parse_single(raw: &str, default_offset_ms: i64) -> (Vec<LyricLine>, i64) {
     if raw.trim().is_empty() {
         return (Vec::new(), default_offset_ms);
@@ -429,5 +491,27 @@ mod tests {
         assert!(load_sidecar_lrc(&audio).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extracts_credits_and_splits_multi_artists() {
+        let parsed = parse_lrc(
+            "[00:00.00]作词 : 方文山\n[00:01.00]作曲：周杰伦\n[00:02.00]编曲 : 钟兴民\n[00:05.00]故事的小黄花\n",
+            None,
+        );
+        let credits = extract_lyric_credits(&parsed.lines);
+        assert_eq!(
+            credits,
+            vec![
+                ("作词".to_string(), "方文山".to_string()),
+                ("作曲".to_string(), "周杰伦".to_string()),
+                ("编曲".to_string(), "钟兴民".to_string()),
+            ]
+        );
+        assert_eq!(
+            split_artists("周杰伦 / 费玉清 feat. 温岚"),
+            vec!["周杰伦", "费玉清", "温岚"]
+        );
+        assert_eq!(split_artists("陈奕迅、王菲 & 陈奕迅"), vec!["陈奕迅", "王菲"]);
     }
 }

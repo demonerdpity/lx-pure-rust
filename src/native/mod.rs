@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 pub mod audio;
+pub mod desktop_lyrics;
 pub mod karaoke;
 pub mod media;
 pub mod sandbox;

@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -31,6 +32,13 @@ pub struct LibraryData {
     pub auto_fallback_source: bool,
     pub close_to_tray: bool,
     pub disable_auto_play_on_launch: bool,
+    pub lyric_font_scale: u8,
+    pub lyric_align_center: bool,
+    pub lyric_offsets_ms: HashMap<String, i64>,
+    pub desktop_lyrics_enabled: bool,
+    pub desktop_lyrics_locked: bool,
+    pub desktop_lyrics_pos: Option<(i32, i32)>,
+    pub desktop_lyrics_font_size: u32,
 }
 
 impl Default for LibraryData {
@@ -50,6 +58,13 @@ impl Default for LibraryData {
             auto_fallback_source: true,
             close_to_tray: true,
             disable_auto_play_on_launch: true,
+            lyric_font_scale: 1,
+            lyric_align_center: false,
+            lyric_offsets_ms: HashMap::new(),
+            desktop_lyrics_enabled: false,
+            desktop_lyrics_locked: false,
+            desktop_lyrics_pos: None,
+            desktop_lyrics_font_size: 28,
         }
     }
 }
@@ -91,6 +106,19 @@ impl LibraryData {
 
     pub fn delete_playlist(&mut self, playlist_id: &str) {
         self.playlists.retain(|p| p.id != playlist_id);
+    }
+
+    pub fn rename_playlist(&mut self, playlist_id: &str, new_name: &str) -> bool {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == playlist_id) {
+            pl.name = trimmed.to_string();
+            true
+        } else {
+            false
+        }
     }
 
     /// Adds the track if the playlist exists and does not already contain it.

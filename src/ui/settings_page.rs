@@ -96,88 +96,174 @@ impl LxPureApp {
     pub(crate) fn on_window_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let key_lower = event.keystroke.key.to_ascii_lowercase();
-        if self.recording_hotkey.is_none() {
+        if let Some(action) = self.recording_hotkey {
             if key_lower == "escape" {
-                let mut dismissed = false;
-                if self.confirm_dialog.take().is_some() {
-                    dismissed = true;
-                } else if self.playlist_picker_tracks.take().is_some() {
-                    dismissed = true;
-                } else if self.context_menu.take().is_some() {
-                    dismissed = true;
-                } else if self.multi_select_mode {
-                    self.multi_select_mode = false;
-                    self.selected_track_ids.clear();
-                    dismissed = true;
+                self.recording_hotkey = None;
+                self.hotkey_error = None;
+                cx.notify();
+                return;
+            }
+            if key_lower == "backspace" {
+                self.recording_hotkey = None;
+                self.apply_hotkey_change(action, String::new(), cx);
+                return;
+            }
+            if matches!(
+                key_lower.as_str(),
+                "control" | "alt" | "shift" | "meta" | "super" | "command"
+            ) {
+                return;
+            }
+            let mods = &event.keystroke.modifiers;
+            if mods.platform {
+                self.hotkey_error =
+                    Some("不支持使用 Win 键，请使用 Ctrl 或 Alt 组合键".to_string());
+                cx.notify();
+                return;
+            }
+            if !mods.control && !mods.alt {
+                self.hotkey_error =
+                    Some("全局快捷键必须包含 Ctrl 或 Alt 修饰键".to_string());
+                cx.notify();
+                return;
+            }
+            let Some(token) = gpui_key_to_token(&event.keystroke.key) else {
+                self.hotkey_error = Some(
+                    "暂不支持该按键，请使用字母、数字、方向键、空格或 F1–F12".to_string(),
+                );
+                cx.notify();
+                return;
+            };
+
+            let mut parts = Vec::new();
+            if mods.control {
+                parts.push("Ctrl");
+            }
+            if mods.alt {
+                parts.push("Alt");
+            }
+            if mods.shift {
+                parts.push("Shift");
+            }
+            parts.push(token.as_str());
+            let chord = parts.join("+");
+            match parse_chord(&chord) {
+                Ok(parsed) => {
+                    self.recording_hotkey = None;
+                    self.apply_hotkey_change(action, parsed.canonical, cx);
                 }
-                if dismissed {
+                Err(err) => {
+                    self.hotkey_error = Some(format!("{err:#}"));
                     cx.notify();
                 }
             }
             return;
         }
-        let Some(action) = self.recording_hotkey else {
-            return;
-        };
-        if key_lower == "escape" {
-            self.recording_hotkey = None;
-            self.hotkey_error = None;
-            cx.notify();
-            return;
-        }
-        if key_lower == "backspace" {
-            self.recording_hotkey = None;
-            self.apply_hotkey_change(action, String::new(), cx);
-            return;
-        }
-        if matches!(
-            key_lower.as_str(),
-            "control" | "alt" | "shift" | "meta" | "super" | "command"
-        ) {
-            return;
-        }
-        let mods = &event.keystroke.modifiers;
-        if mods.platform {
-            self.hotkey_error = Some("不支持使用 Win 键，请使用 Ctrl 或 Alt 组合键".to_string());
-            cx.notify();
-            return;
-        }
-        if !mods.control && !mods.alt {
-            self.hotkey_error = Some("全局快捷键必须包含 Ctrl 或 Alt 修饰键".to_string());
-            cx.notify();
-            return;
-        }
-        let Some(token) = gpui_key_to_token(&event.keystroke.key) else {
-            self.hotkey_error = Some("暂不支持该按键，请使用字母、数字、方向键、空格或 F1–F12".to_string());
-            cx.notify();
-            return;
-        };
 
-        let mut parts = Vec::new();
-        if mods.control {
-            parts.push("Ctrl");
-        }
-        if mods.alt {
-            parts.push("Alt");
-        }
-        if mods.shift {
-            parts.push("Shift");
-        }
-        parts.push(token.as_str());
-        let chord = parts.join("+");
-        match parse_chord(&chord) {
-            Ok(parsed) => {
-                self.recording_hotkey = None;
-                self.apply_hotkey_change(action, parsed.canonical, cx);
+        if key_lower == "escape" {
+            let mut dismissed = false;
+            if self.confirm_dialog.take().is_some() {
+                dismissed = true;
+            } else if self.artist_picker.take().is_some() {
+                dismissed = true;
+            } else if self.renaming_playlist.take().is_some() {
+                dismissed = true;
+            } else if self.playlist_picker_tracks.take().is_some() {
+                dismissed = true;
+            } else if self.quality_sheet_open || self.sleep_timer_open {
+                self.quality_sheet_open = false;
+                self.sleep_timer_open = false;
+                dismissed = true;
+            } else if self.playlist_context_menu.take().is_some() {
+                dismissed = true;
+            } else if self.context_menu.take().is_some() {
+                dismissed = true;
+            } else if self.multi_select_mode {
+                self.multi_select_mode = false;
+                self.selected_track_ids.clear();
+                dismissed = true;
+            } else if self.full_player_open {
+                self.full_player_open = false;
+                dismissed = true;
             }
-            Err(err) => {
-                self.hotkey_error = Some(format!("{err:#}"));
+            if dismissed {
                 cx.notify();
             }
+            return;
+        }
+
+        let modal_open = self.confirm_dialog.is_some()
+            || self.artist_picker.is_some()
+            || self.renaming_playlist.is_some()
+            || self.playlist_picker_tracks.is_some();
+        if modal_open || self.any_input_focused(window, cx) {
+            return;
+        }
+
+        let mods = event.keystroke.modifiers;
+        if mods.secondary(cx) && !mods.alt && key_lower == "f" {
+            match &self.destination {
+                Destination::Playlist(_)
+                | Destination::Favorites
+                | Destination::LocalMusic
+                | Destination::Recent => {
+                    self.full_player_open = false;
+                    self.collection_search_active = true;
+                    self.focus_collection_search_input(window, cx);
+                    cx.notify();
+                }
+                _ => {
+                    self.full_player_open = false;
+                    self.destination = Destination::Search;
+                    self.focus_global_search_input(window, cx);
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        if mods.secondary(cx) && !mods.alt && key_lower == "l" {
+            self.full_player_open = !self.full_player_open;
+            self.context_menu = None;
+            self.playlist_context_menu = None;
+            cx.notify();
+            return;
+        }
+        if mods.control || mods.alt || mods.platform || mods.shift {
+            return;
+        }
+
+        match key_lower.as_str() {
+            " " | "space" => {
+                self.toggle_play_pause(cx);
+            }
+            "left" | "arrowleft" => {
+                let pos = self.snapshot.position_ms;
+                self.seek_to_ms(pos.saturating_sub(5_000), window, cx);
+            }
+            "right" | "arrowright" => {
+                let pos = self.snapshot.position_ms;
+                let dur = self.snapshot.duration_ms;
+                let target = if dur > 0 {
+                    (pos + 5_000).min(dur)
+                } else {
+                    pos + 5_000
+                };
+                self.seek_to_ms(target, window, cx);
+            }
+            "up" | "arrowup" => {
+                self.adjust_volume_by(0.05, window, cx);
+            }
+            "down" | "arrowdown" => {
+                self.adjust_volume_by(-0.05, window, cx);
+            }
+            "m" => {
+                self.toggle_mute(window, cx);
+            }
+            _ => {}
         }
     }
 
@@ -1150,6 +1236,73 @@ impl LxPureApp {
                             .child(Self::render_switch_pill(
                                 p,
                                 self.library.show_translation_lyrics,
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .id("set-toggle-desktop-lyrics")
+                            .cursor_pointer()
+                            .items_center()
+                            .justify_between()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_desktop_lyrics(cx);
+                            }))
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_primary)
+                                            .child("桌面悬浮歌词"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_tertiary)
+                                            .child("在桌面置顶悬浮显示实时歌词，悬停可拖动或锁定穿透"),
+                                    ),
+                            )
+                            .child(Self::render_switch_pill(
+                                p,
+                                self.library.desktop_lyrics_enabled,
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .id("set-toggle-desktop-lyrics-lock")
+                            .cursor_pointer()
+                            .items_center()
+                            .justify_between()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.library.desktop_lyrics_enabled {
+                                    this.show_toast("请先开启桌面悬浮歌词", cx);
+                                    return;
+                                }
+                                let next = !this.library.desktop_lyrics_locked;
+                                this.set_desktop_lyrics_locked(next, cx);
+                            }))
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_primary)
+                                            .child("锁定桌面歌词穿透"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_tertiary)
+                                            .child("锁定后鼠标点击将穿透歌词窗口，避免误触影响桌面操作"),
+                                    ),
+                            )
+                            .child(Self::render_switch_pill(
+                                p,
+                                self.library.desktop_lyrics_locked,
                             )),
                     )
                     .into_any_element(),
