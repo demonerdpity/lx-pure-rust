@@ -470,6 +470,33 @@ pub fn is_bluetooth_output(name: &str) -> bool {
     .any(|marker| lower.contains(marker))
 }
 
+/// Heuristic detection of loudspeaker / monitor outputs where enabling live microphone
+/// ear-monitor risks an acoustic feedback howling loop with a desktop or laptop mic.
+pub fn is_likely_speaker_output(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    let explicitly_headphone = ["headphone", "headset", "earphone", "earbud", "耳机", "耳麦"]
+        .iter()
+        .any(|m| lower.contains(m));
+    if explicitly_headphone {
+        return false;
+    }
+    [
+        "speaker",
+        "扬声器",
+        "音箱",
+        "漫步者",
+        "edifier",
+        "soundbar",
+        "hdmi",
+        "display audio",
+        "nvidia high definition audio",
+        "amd high definition audio",
+        "intel(r) display audio",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
 /// Slider position (0..=6) -> monitor gain (0..=24), piecewise 0..2 / 2..4 / 4..6.
 pub fn monitor_slider_to_gain(position: f32) -> f32 {
     if position <= 2.0 {
@@ -2131,6 +2158,11 @@ mod tests {
         assert!(is_bluetooth_output("Hands-Free AG Audio"));
         assert!(!is_bluetooth_output("Speakers (Realtek USB Audio)"));
         assert!(!is_bluetooth_output("Headphones"));
+        assert!(is_likely_speaker_output("扬声器 (Senary Audio)"));
+        assert!(is_likely_speaker_output("漫步者n300 (Senary Audio)"));
+        assert!(is_likely_speaker_output("G7u (NVIDIA High Definition Audio)"));
+        assert!(!is_likely_speaker_output("Headphones (USB Audio)"));
+        assert!(!is_likely_speaker_output("有线耳机 (Senary Audio)"));
         assert_eq!(profile_key_for_device("  "), "windows-default");
         assert_eq!(profile_key_for_device("AirPods Pro"), "windows-airpods_pro");
         assert_eq!(profile_key_for_device("USB 声卡"), "windows-usb_声卡");

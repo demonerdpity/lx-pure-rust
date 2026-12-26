@@ -57,9 +57,10 @@ typedef struct lx_ktv_dsp {
     lx_ktv_biquad hpf;
     float rumble_lp;
 
-    /* 2. Soft downward expander / gate */
+    /* 2. Adaptive noise-floor downward expander / gate */
     float gate_env;
     float gate_gain;
+    float noise_floor;
 
     /* 3. Vocal compressor (RMS/Peak hybrid) */
     float comp_env;
@@ -205,6 +206,7 @@ static void lx_ktv_dsp_init(lx_ktv_dsp* d) {
     memset(d, 0, sizeof(*d));
     lx_ktv_dsp_coeffs(d);
     d->comp_gain = 1.0f;
+    d->noise_floor = 0.004f;
 }
 
 static void lx_ktv_dsp_reset(lx_ktv_dsp* d) {
@@ -217,6 +219,7 @@ static void lx_ktv_dsp_reset(lx_ktv_dsp* d) {
     d->rumble_lp = 0.0f;
     d->gate_env = 0.0f;
     d->gate_gain = 0.0f;
+    d->noise_floor = 0.004f;
     d->comp_env = 0.0f;
     d->comp_gain = 1.0f;
     d->deess_sc.z1 = d->deess_sc.z2 = 0.0f;
@@ -323,17 +326,25 @@ static void lx_ktv_dsp_process_ex(lx_ktv_dsp* d, float in_sample, float mon_gain
     d->rumble_lp += 0.0085f * (hp - d->rumble_lp);
     const float voice = hp - mix * 0.85f * d->rumble_lp;
 
-    /* 2. Soft-knee downward expander / smooth noise floor gate */
+    /* 2. Adaptive noise-floor downward expander / smooth noise gate:
+       Tracks steady room/fan floor so quiet pauses stay clean even on laptop mics. */
     const float abs_hp = fabsf(voice);
-    d->gate_env += (abs_hp - d->gate_env) * (abs_hp > d->gate_env ? 0.012f : 0.00045f);
-    const float floor_lo = 0.0011f + 0.0005f * mix;
-    const float floor_span = 0.0038f;
+    d->gate_env += (abs_hp - d->gate_env) * (abs_hp > d->gate_env ? 0.014f : 0.0005f);
+    if (d->gate_env < d->noise_floor) {
+        d->noise_floor += (d->gate_env - d->noise_floor) * 0.002f;
+    } else if (d->gate_env < 0.025f) {
+        d->noise_floor += (d->gate_env - d->noise_floor) * 0.000018f;
+    }
+    if (d->noise_floor < 0.0012f) d->noise_floor = 0.0012f;
+    if (d->noise_floor > 0.022f) d->noise_floor = 0.022f;
+    const float floor_lo = fmaxf(0.0022f, d->noise_floor * (1.45f + 0.35f * mix));
+    const float floor_span = fmaxf(0.0045f, d->noise_floor * 1.35f);
     const float open = fminf(1.0f, fmaxf(0.0f, (d->gate_env - floor_lo) / floor_span));
     /* Smooth cubic ease-in avoids hard chopping on vocal tails */
     const float smooth_open = open * open * (3.0f - 2.0f * open);
     const float gate_target = smooth_open * (1.0f - mix * (1.0f - smooth_open));
-    const float close_rate = 0.0018f / (1.0f + 9.0f * mix);
-    d->gate_gain += (gate_target - d->gate_gain) * (gate_target > d->gate_gain ? 0.025f : close_rate);
+    const float close_rate = 0.0022f / (1.0f + 6.0f * mix);
+    d->gate_gain += (gate_target - d->gate_gain) * (gate_target > d->gate_gain ? 0.028f : close_rate);
     float g = voice * d->gate_gain;
 
     /* 3. Studio soft-knee vocal compressor (keeps weak signals strictly linear, tames loud peaks) */

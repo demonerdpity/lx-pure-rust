@@ -241,6 +241,8 @@ typedef struct lx_karaoke {
     float mon_last;
     float mon_frac;
     float mon_level, mon_peak, mon_voice_env;
+    float mon_fb_atten;
+    ma_uint32 mon_fb_hold;
     int mon_primed;
     ma_uint32 mon_fade;
     MA_ATOMIC(4, ma_uint32) mon_capture_block;
@@ -281,6 +283,8 @@ static void lx_karaoke_reset_monitor(lx_karaoke* p) {
     p->mon_last = 0.0f;
     p->mon_frac = 0.0f;
     p->mon_level = p->mon_peak = p->mon_voice_env = 0.0f;
+    p->mon_fb_atten = 1.0f;
+    p->mon_fb_hold = 0;
     p->mon_primed = 0;
     p->mon_fade = 0;
     lx_ktv_dsp_reset(&p->mon_dsp);
@@ -494,11 +498,24 @@ static void lx_karaoke_playback_callback(ma_device* device, void* output, const 
                     p->mon_dsp.enhance = fminf(1.0f, fmaxf(0.0f, (p->mon_level - 8.0f) / 16.0f));
                     const float mon_wet = p->mon_preset_locked ? -1.0f : lx_karaoke_load_gain(&p->mon_wet_bits);
                     lx_ktv_dsp_process_ex(&p->mon_dsp, x, 1.0f, mon_preset, mon_wet, &mon_l, &mon_r);
-                    /* Stereo-linked peak hold with ~80 ms release, before mixing music. */
+                    /* Stereo-linked peak hold with ~80 ms release + sustained-feedback guard. */
                     const float peak = fmaxf(fabsf(mon_l), fabsf(mon_r));
                     p->mon_peak = fmaxf(peak, p->mon_peak * 0.99972f);
-                    const float level = p->mon_peak * p->mon_level > 0.94f
-                        ? 0.94f / p->mon_peak : p->mon_level;
+                    if (p->mon_peak * p->mon_level > 0.90f) {
+                        if (p->mon_fb_hold < 88200u) p->mon_fb_hold++;
+                        if (p->mon_fb_hold > 4000u) {
+                            p->mon_fb_atten = fmaxf(0.12f, p->mon_fb_atten * 0.9994f);
+                        }
+                    } else {
+                        if (p->mon_fb_hold > 8u) p->mon_fb_hold -= 8u;
+                        else p->mon_fb_hold = 0u;
+                        if (p->mon_fb_hold == 0u && p->mon_fb_atten < 1.0f) {
+                            p->mon_fb_atten = fminf(1.0f, p->mon_fb_atten + 0.00004f);
+                        }
+                    }
+                    const float eff_gain = p->mon_level * p->mon_fb_atten;
+                    const float level = p->mon_peak * eff_gain > 0.92f
+                        ? 0.92f / p->mon_peak : eff_gain;
                     mon_l *= level;
                     mon_r *= level;
                     /* Subtle vocal-priority sidechain ducking (-1.4 dB max) when effects active */
@@ -677,7 +694,7 @@ static ma_result lx_karaoke_init_capture(lx_karaoke* p, const char* rec_out_pcm_
         }
     }
     config.capture.shareMode = ma_share_mode_shared;
-    config.periodSizeInMilliseconds = try_exclusive ? 3 : 5;
+    config.periodSizeInMilliseconds = 4;
     p->capture_exclusive = 0;
     result = ma_device_init(&p->capture_context, &config, &p->capture);
     if (result != MA_SUCCESS) return result;
@@ -732,6 +749,8 @@ static void lx_karaoke_init_defaults(lx_karaoke* p, int mode, int silent) {
     lx_karaoke_store_wet(&p->mon_wet_bits, 0.18f);
     ma_atomic_store_i32(&p->mon_preset, LX_MON_PRESET_KTV);
     p->mon_preset_locked = 0;
+    p->mon_fb_atten = 1.0f;
+    p->mon_fb_hold = 0;
     lx_ktv_dsp_init(&p->mon_dsp);
     ma_atomic_store_i32(&p->rec_offset_frames, 0);
     ma_atomic_store_32(&p->pitch_semitones_bits, lx_karaoke_float_bits(0.0f));
@@ -1081,7 +1100,7 @@ LX_EXPORT int lx_karaoke_set_exclusive(void* handle, int enable_exclusive) {
     if (!p || p->mode != 0 || p->silent) return 0;
     const int want = enable_exclusive ? 1 : 0;
     if (want == p->exclusive_requested)
-        return (p->playback_exclusive && (!p->capture_ready || p->capture_exclusive)) ? 1 : 0;
+        return p->playback_exclusive ? 1 : 0;
 
     const int was_playing = p->playback_ready && ma_device_is_started(&p->playback);
     const int had_capture = p->capture_ready;
@@ -1095,7 +1114,10 @@ LX_EXPORT int lx_karaoke_set_exclusive(void* handle, int enable_exclusive) {
 
     const ma_result playback_result = lx_karaoke_init_playback(p, p->playback_index, want);
     if (had_capture) {
-        if (lx_karaoke_init_capture(p, NULL, p->capture_index, want) != MA_SUCCESS)
+        /* Keep capture in low-latency shared WASAPI mode so OS mic-array noise suppression,
+           beamforming and echo cancellation stay active (exclusive capture bypasses APOs and
+           exposes raw MEMS hiss on laptop mic arrays). */
+        if (lx_karaoke_init_capture(p, NULL, p->capture_index, 0) != MA_SUCCESS)
             lx_karaoke_teardown_capture_device_only(p);
     }
     p->exclusive_requested = want;
@@ -1110,7 +1132,7 @@ LX_EXPORT int lx_karaoke_set_exclusive(void* handle, int enable_exclusive) {
                 ma_device_stop(&p->capture);
         }
     }
-    return (p->playback_exclusive && (!p->capture_ready || p->capture_exclusive)) ? 1 : 0;
+    return p->playback_exclusive ? 1 : 0;
 }
 
 LX_EXPORT void lx_karaoke_set_review_mix(void* handle, float acc_gain, float rec_gain, int offset_ms, float reverb_wet) {
@@ -1179,7 +1201,7 @@ LX_EXPORT int lx_karaoke_get_monitor_latency_ms(void* handle) {
 
 LX_EXPORT int lx_karaoke_is_exclusive(void* handle) {
     lx_karaoke* p = (lx_karaoke*)handle;
-    return p && p->playback_exclusive && (!p->capture_ready || p->capture_exclusive) ? 1 : 0;
+    return p && p->playback_exclusive ? 1 : 0;
 }
 
 LX_EXPORT int lx_karaoke_get_output_latency_ms(void* handle) {

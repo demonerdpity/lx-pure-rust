@@ -15,8 +15,9 @@ use crate::core::downloads::stage_stream_file;
 use crate::core::karaoke_models::{
     KaraokeMode, KaraokePlaylistItem, KaraokePymssModel, KaraokeQueueItemStatus, KaraokeRecord,
     KaraokeScoreSummary, KaraokeScorer, LatencyProfile, MonitorPreset, PitchBar, PitchVerdict,
-    ReverbPreset, YinPitchDetector, is_bluetooth_output, karaoke_song_key, karaoke_stem_key,
-    mix_karaoke_to_wav, monitor_gain_to_slider, monitor_slider_to_gain, profile_key_for_device,
+    ReverbPreset, YinPitchDetector, is_bluetooth_output, is_likely_speaker_output,
+    karaoke_song_key, karaoke_stem_key, mix_karaoke_to_wav, monitor_gain_to_slider,
+    monitor_slider_to_gain, profile_key_for_device,
 };
 use crate::core::karaoke_prep::{
     PreparedKaraokeStems, PymssAddonStatus, prepare_ai_stems, prepare_local_fast,
@@ -392,8 +393,14 @@ impl LxPureApp {
         room.pymss_model = cfg.resolved_pymss_model();
         room.auto_upload = cfg.auto_upload_local_stems;
         room.acc_gain = cfg.singing_acc_gain.clamp(0.1, 1.0);
-        room.monitor_enabled = cfg.monitor_enabled;
-        room.monitor_gain = cfg.monitor_gain.clamp(0.0, 24.0);
+        // Never auto-enable live ear-monitor on room entry: if the user switched to external
+        // speakers (or built-in mic array), auto-routing mic -> speaker causes instant howling.
+        room.monitor_enabled = false;
+        room.monitor_gain = if !cfg.monitor_gain.is_finite() || cfg.monitor_gain > 2.0 {
+            1.0
+        } else {
+            cfg.monitor_gain.clamp(0.0, 2.0)
+        };
         room.monitor_preset = MonitorPreset::from_i32(cfg.monitor_preset);
 
         let cover_local = self.resolved_cover_for(&track);
@@ -606,10 +613,15 @@ impl LxPureApp {
     fn apply_karaoke_monitor(&mut self) {
         let out_name = self.active_output_name();
         let is_bt = is_bluetooth_output(&out_name);
+        let is_speaker = is_likely_speaker_output(&out_name);
         if is_bt && self.karaoke_room.monitor_enabled {
             self.karaoke_room.monitor_enabled = false;
             self.karaoke_room.monitor_hint =
                 Some("检测到蓝牙设备，延迟较高，耳返仅建议有线/USB 耳机使用".to_string());
+        } else if is_speaker && self.karaoke_room.monitor_enabled {
+            self.karaoke_room.monitor_hint = Some(format!(
+                "注意：当前输出「{out_name}」疑似外放音箱，开启耳返易与麦克风产生啸叫与高底噪，建议佩戴有线耳机后再开启"
+            ));
         } else {
             self.karaoke_room.monitor_hint = None;
         }
@@ -629,8 +641,9 @@ impl LxPureApp {
                 self.karaoke_room.monitor_latency_ms = session.monitor_latency_ms();
             }
         }
-        self.karaoke_config.monitor_enabled = self.karaoke_room.monitor_enabled;
-        self.karaoke_config.monitor_gain = self.karaoke_room.monitor_gain;
+        // Never persist monitor_enabled=true across sessions so reopening K歌 on speakers never howls.
+        self.karaoke_config.monitor_enabled = false;
+        self.karaoke_config.monitor_gain = self.karaoke_room.monitor_gain.clamp(0.0, 2.0);
         self.karaoke_config.monitor_preset = self.karaoke_room.monitor_preset.index();
         self.karaoke_config.singing_acc_gain = self.karaoke_room.acc_gain;
         let _ = self.karaoke_store.save_config(&self.karaoke_config);
