@@ -17,6 +17,8 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const USER_AGENT: &str = "LXPureRust";
 const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_METADATA_BYTES: usize = 1_000_000;
+const CHECKSUMS_FILE_NAME: &str = "SHA256SUMS.txt";
+const MAX_CHECKSUMS_BYTES: usize = 64 * 1024;
 const MAX_REDIRECTS: u32 = 5;
 const REDIRECT_CODES: [u16; 5] = [301, 302, 303, 307, 308];
 const OFFICIAL_ASSET_HOSTS: [&str; 3] = [
@@ -88,10 +90,7 @@ fn official_release_page(tag: &str) -> Option<String> {
     Some(format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/tag/{tag}"))
 }
 
-pub fn is_official_installer_url(tag: &str, name: &str, url: &str) -> bool {
-    if !is_setup_installer_name(tag, name) {
-        return false;
-    }
+pub fn is_official_release_file_url(tag: &str, filename: &str, url: &str) -> bool {
     let Ok(parsed) = Url::parse(url) else {
         return false;
     };
@@ -102,7 +101,11 @@ pub fn is_official_installer_url(tag: &str, name: &str, url: &str) -> bool {
         && parsed.password().is_none()
         && parsed.query().is_none()
         && parsed.fragment().is_none()
-        && parsed.path() == format!("/{REPO_OWNER}/{REPO_NAME}/releases/download/{tag}/{name}")
+        && parsed.path() == format!("/{REPO_OWNER}/{REPO_NAME}/releases/download/{tag}/{filename}")
+}
+
+pub fn is_official_installer_url(tag: &str, name: &str, url: &str) -> bool {
+    is_setup_installer_name(tag, name) && is_official_release_file_url(tag, name, url)
 }
 
 pub fn is_allowed_asset_redirect(url: &str) -> bool {
@@ -153,6 +156,65 @@ fn resolve_asset_redirect(
         return None;
     }
     Some(target.to_string())
+}
+
+fn resolve_release_file_redirect(
+    current_url: &str,
+    location: &str,
+    tag: &str,
+    filename: &str,
+) -> Option<String> {
+    let base = Url::parse(current_url).ok()?;
+    let target = base.join(location).ok()?;
+    if !is_allowed_asset_redirect(target.as_str()) {
+        return None;
+    }
+    if target.host_str() == Some("github.com")
+        && !is_official_release_file_url(tag, filename, target.as_str())
+    {
+        return None;
+    }
+    Some(target.to_string())
+}
+
+fn extract_tag_from_latest_redirect(base_url: &str, location: &str) -> Option<String> {
+    let base = Url::parse(base_url).ok()?;
+    let target = base.join(location).ok()?;
+    if target.scheme() != "https"
+        || target.port_or_known_default() != Some(443)
+        || target.host_str() != Some("github.com")
+        || !target.username().is_empty()
+        || target.password().is_some()
+        || target.query().is_some()
+        || target.fragment().is_some()
+    {
+        return None;
+    }
+    let prefix = format!("/{REPO_OWNER}/{REPO_NAME}/releases/tag/");
+    let tag = target.path().strip_prefix(&prefix)?;
+    if tag.contains('/') || parse_semver(tag).is_none() {
+        return None;
+    }
+    Some(tag.to_string())
+}
+
+fn parse_sha256sums(body: &str, expected_filename: &str) -> Option<String> {
+    let body = body.strip_prefix('\u{feff}').unwrap_or(body);
+    for line in body.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((hash, rest)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let rest = rest.trim();
+        let filename = rest.strip_prefix('*').unwrap_or(rest).trim();
+        if filename == expected_filename && is_valid_sha256_hex(hash) {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
 }
 
 fn is_valid_installer_metadata(installer: &ReleaseInstaller) -> bool {
@@ -324,9 +386,7 @@ pub fn check_latest_release(current_version: &str) -> UpdateCheckResult {
     match response.status().as_u16() {
         200 => {}
         403 | 429 => {
-            return UpdateCheckResult::Unavailable(
-                "GitHub 查询受到限流，请稍后重试，或打开官方发布页手动下载。".to_string(),
-            );
+            return check_latest_release_via_web_fallback(&client, current_version);
         }
         404 => {
             return UpdateCheckResult::Unavailable("当前没有公开的正式版本。".to_string());
@@ -351,6 +411,170 @@ pub fn check_latest_release(current_version: &str) -> UpdateCheckResult {
         return unavailable_anomalous();
     };
     evaluate_release(current_version, &text)
+}
+
+fn check_latest_release_via_web_fallback(
+    client: &reqwest::blocking::Client,
+    current_version: &str,
+) -> UpdateCheckResult {
+    check_web_fallback_with_policy(client, current_version, |url| url.to_string())
+}
+
+fn check_web_fallback_with_policy<F>(
+    client: &reqwest::blocking::Client,
+    current_version: &str,
+    to_wire: F,
+) -> UpdateCheckResult
+where
+    F: Fn(&str) -> String,
+{
+    let rate_limited = || {
+        UpdateCheckResult::Unavailable(
+            "GitHub 查询受到限流，请稍后重试，或打开官方发布页手动下载。".to_string(),
+        )
+    };
+    let Some(local) = parse_semver(current_version) else {
+        return UpdateCheckResult::Unavailable("当前版本号无法识别。".to_string());
+    };
+    let latest_url = format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/latest");
+    let Ok(response) = client.head(to_wire(&latest_url)).send() else {
+        return rate_limited();
+    };
+    if !REDIRECT_CODES.contains(&response.status().as_u16()) {
+        return rate_limited();
+    }
+    let Some(location) = response
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return rate_limited();
+    };
+    let Some(tag) = extract_tag_from_latest_redirect(&latest_url, location) else {
+        return rate_limited();
+    };
+    let Some(remote) = parse_semver(&tag) else {
+        return rate_limited();
+    };
+    if remote <= local {
+        return UpdateCheckResult::Current {
+            current: format!("{}.{}.{}", local.0, local.1, local.2),
+        };
+    }
+    let Some(page_url) = official_release_page(&tag) else {
+        return rate_limited();
+    };
+    let Some(name) = setup_installer_names(&tag).map(|names| names[0].clone()) else {
+        return rate_limited();
+    };
+    let release_download =
+        format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/{tag}");
+    let checksums_url = format!("{release_download}/{CHECKSUMS_FILE_NAME}");
+    let Some(sha256) = (|| -> Option<String> {
+        let mut current_url = checksums_url;
+        let mut redirects = 0u32;
+        let response = loop {
+            let response = client.get(to_wire(&current_url)).send().ok()?;
+            let status = response.status();
+            if REDIRECT_CODES.contains(&status.as_u16()) {
+                redirects += 1;
+                if redirects > MAX_REDIRECTS {
+                    return None;
+                }
+                let location = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)?
+                    .to_str()
+                    .ok()?;
+                current_url = resolve_release_file_redirect(
+                    &current_url,
+                    location,
+                    &tag,
+                    CHECKSUMS_FILE_NAME,
+                )?;
+                continue;
+            }
+            if status != reqwest::StatusCode::OK {
+                return None;
+            }
+            break response;
+        };
+        let mut body = Vec::new();
+        response
+            .take((MAX_CHECKSUMS_BYTES + 1) as u64)
+            .read_to_end(&mut body)
+            .ok()?;
+        if body.len() > MAX_CHECKSUMS_BYTES {
+            return None;
+        }
+        parse_sha256sums(&String::from_utf8(body).ok()?, &name)
+    })() else {
+        return UpdateCheckResult::AssetsPending {
+            tag,
+            page_url,
+            detail: "已检测到新版本，但 GitHub API 限流且未找到官方 SHA-256 校验文件，已禁用直接下载。请打开官方发布页手动下载。".to_string(),
+        };
+    };
+    let installer_url = format!("{release_download}/{name}");
+    let Some(size) = (|| -> Option<u64> {
+        let mut current_url = installer_url.clone();
+        let mut redirects = 0u32;
+        let response = loop {
+            let response = client.head(to_wire(&current_url)).send().ok()?;
+            let status = response.status();
+            if REDIRECT_CODES.contains(&status.as_u16()) {
+                redirects += 1;
+                if redirects > MAX_REDIRECTS {
+                    return None;
+                }
+                let location = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)?
+                    .to_str()
+                    .ok()?;
+                current_url = resolve_asset_redirect(&current_url, location, &tag, &name)?;
+                continue;
+            }
+            if status != reqwest::StatusCode::OK {
+                return None;
+            }
+            break response;
+        };
+        let size = response
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)?
+            .to_str()
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()?;
+        (1..=MAX_INSTALLER_BYTES).contains(&size).then_some(size)
+    })() else {
+        return UpdateCheckResult::AssetsPending {
+            tag,
+            page_url,
+            detail: "已检测到新版本，但无法获取安装包大小信息。请稍后重试，或打开官方发布页手动下载。".to_string(),
+        };
+    };
+    let installer = ReleaseInstaller {
+        tag: tag.clone(),
+        name,
+        url: installer_url,
+        size,
+        sha256,
+    };
+    if !is_valid_installer_metadata(&installer) {
+        return UpdateCheckResult::AssetsPending {
+            tag,
+            page_url,
+            detail: "已检测到新版本，但无法获取安装包大小信息。请稍后重试，或打开官方发布页手动下载。".to_string(),
+        };
+    }
+    UpdateCheckResult::Available {
+        tag,
+        page_url,
+        installer,
+    }
 }
 
 pub fn download_and_verify_installer<F>(
@@ -985,5 +1209,172 @@ mod tests {
         assert!(launch_installer(&txt).is_err());
         assert!(launch_installer(&dir.join("missing.exe")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn latest_redirect_extraction_validates_host_and_tag() {
+        let base = "https://github.com/demonerdpity/lx-pure-rust/releases/latest";
+        assert_eq!(
+            extract_tag_from_latest_redirect(
+                base,
+                "https://github.com/demonerdpity/lx-pure-rust/releases/tag/v0.6.12",
+            ),
+            Some("v0.6.12".to_string())
+        );
+        assert_eq!(
+            extract_tag_from_latest_redirect(
+                base,
+                "/demonerdpity/lx-pure-rust/releases/tag/v0.6.12",
+            ),
+            Some("v0.6.12".to_string())
+        );
+        assert_eq!(
+            extract_tag_from_latest_redirect(
+                base,
+                "https://github.com/demonerdpity/lx-pure-desktop/releases/tag/v0.6.12",
+            ),
+            None
+        );
+        assert_eq!(
+            extract_tag_from_latest_redirect(
+                base,
+                "http://github.com/demonerdpity/lx-pure-rust/releases/tag/v0.6.12",
+            ),
+            None
+        );
+        assert_eq!(
+            extract_tag_from_latest_redirect(
+                base,
+                "https://github.com/demonerdpity/lx-pure-rust/releases/tag/v0.6.12?x=1",
+            ),
+            None
+        );
+        assert_eq!(
+            extract_tag_from_latest_redirect(
+                base,
+                "https://github.com/demonerdpity/lx-pure-rust/releases/tag/v0.6.12#frag",
+            ),
+            None
+        );
+        assert_eq!(
+            extract_tag_from_latest_redirect(
+                base,
+                "https://github.com/demonerdpity/lx-pure-rust/releases/tag/not-semver",
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn checksums_parsing_handles_formats_and_rejects_invalid() {
+        let hash = "ab".repeat(32);
+        let name = "LXPureRust-0.6.12-Setup.exe";
+        assert_eq!(
+            parse_sha256sums(&format!("{hash}  {name}\n"), name),
+            Some(hash.clone())
+        );
+        assert_eq!(
+            parse_sha256sums(&format!("{hash} *{name}\n"), name),
+            Some(hash.clone())
+        );
+        assert_eq!(
+            parse_sha256sums(&format!("\u{feff}{hash} *{name}\r\n"), name),
+            Some(hash.clone())
+        );
+        assert_eq!(
+            parse_sha256sums(&format!("{hash}  LXPureDesk-0.6.12-Setup.exe\n"), name),
+            None
+        );
+        assert_eq!(
+            parse_sha256sums(&format!("{}  {name}\n", "zz".repeat(32)), name),
+            None
+        );
+    }
+
+    fn test_client() -> reqwest::blocking::Client {
+        reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+    }
+
+    fn head_length_response(length: u64) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn web_fallback_resolves_available_installer() {
+        let hash = "ab".repeat(32);
+        let name = "LXPureRust-0.6.12-Setup.exe";
+        let checksums = format!("{hash} *{name}\n");
+        let (base, handle) = spawn_http_server(vec![
+            redirect_response(
+                "https://github.com/demonerdpity/lx-pure-rust/releases/tag/v0.6.12",
+            ),
+            ok_response(checksums.as_bytes()),
+            head_length_response(4096),
+        ]);
+        let client = test_client();
+        let result =
+            check_web_fallback_with_policy(&client, "0.5.0", |_| format!("{base}/request"));
+        handle.join().unwrap();
+        assert_eq!(
+            result,
+            UpdateCheckResult::Available {
+                tag: "v0.6.12".to_string(),
+                page_url:
+                    "https://github.com/demonerdpity/lx-pure-rust/releases/tag/v0.6.12"
+                        .to_string(),
+                installer: ReleaseInstaller {
+                    tag: "v0.6.12".to_string(),
+                    name: name.to_string(),
+                    url: format!(
+                        "https://github.com/demonerdpity/lx-pure-rust/releases/download/v0.6.12/{name}"
+                    ),
+                    size: 4096,
+                    sha256: hash,
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn web_fallback_reports_current_release() {
+        let (base, handle) = spawn_http_server(vec![redirect_response(
+            "https://github.com/demonerdpity/lx-pure-rust/releases/tag/v0.6.12",
+        )]);
+        let client = test_client();
+        let result =
+            check_web_fallback_with_policy(&client, "0.6.12", |_| format!("{base}/request"));
+        handle.join().unwrap();
+        assert_eq!(
+            result,
+            UpdateCheckResult::Current {
+                current: "0.6.12".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn web_fallback_requires_official_checksums() {
+        let (base, handle) = spawn_http_server(vec![
+            redirect_response(
+                "https://github.com/demonerdpity/lx-pure-rust/releases/tag/v0.6.12",
+            ),
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        ]);
+        let client = test_client();
+        let result =
+            check_web_fallback_with_policy(&client, "0.5.0", |_| format!("{base}/request"));
+        handle.join().unwrap();
+        assert!(matches!(
+            result,
+            UpdateCheckResult::AssetsPending { ref tag, ref detail, .. }
+                if tag == "v0.6.12" && detail.contains("SHA-256")
+        ));
     }
 }

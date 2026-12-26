@@ -114,6 +114,10 @@ if (-not (Test-Path $InstallerPath)) {
 $Installer = Get-Item $InstallerPath
 $SizeMb = [math]::Round($Installer.Length / 1MB, 2)
 $Sha256 = (Get-FileHash $InstallerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$ChecksumsPath = Join-Path $RepoRoot "dist\SHA256SUMS.txt"
+$ChecksumsLine = "$Sha256  LXPureRust-$Version-Setup.exe`n"
+[System.IO.File]::WriteAllText($ChecksumsPath, $ChecksumsLine, (New-Object System.Text.UTF8Encoding($false)))
+Write-Host "Checksums: $ChecksumsPath"
 
 Write-Host "Installer: $InstallerPath"
 Write-Host ("Size: {0} MB" -f $SizeMb)
