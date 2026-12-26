@@ -103,7 +103,7 @@ class WarmSeparatorHolder:
             self.sep = MSSeparator.from_model_name(
                 catalog_model,
                 model_dir=models_dir,
-                download=True,
+                download=False,
                 source="modelscope",
                 device=self.device,
                 use_tta=False,
@@ -114,7 +114,7 @@ class WarmSeparatorHolder:
             self.sep = MSSeparator.from_model_name(
                 catalog_model,
                 model_dir=models_dir,
-                download=True,
+                download=False,
                 source="hf-mirror",
                 device=self.device,
                 use_tta=False,

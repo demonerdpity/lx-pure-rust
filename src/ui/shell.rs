@@ -789,6 +789,10 @@ impl LxPureApp {
     }
 
     fn hydrate_track_local(&self, mut track: Track) -> Track {
+        if track.local_path.as_deref().is_some_and(|p| {
+            let path = Path::new(p);
+            path.starts_with(self.download_store.stream_cache_dir()) && !crate::core::downloads::valid_cached_audio(path)
+        }) { track.local_path = None; }
         if track
             .local_path
             .as_deref()
@@ -826,9 +830,10 @@ impl LxPureApp {
         let seq = self.resolve_generation;
         let preferred = self.library.preferred_quality;
         let sources = self.sources.clone();
+        let auto_fallback = self.library.auto_fallback_source;
         let cache_dir = self.download_store.stream_cache_dir();
         let covers_dir = self.store.covers_dir();
-        self.status_toast = Some(format!("正在解析并缓冲「{}」…", track.title));
+        self.status_toast = Some(format!("正在解析并完整缓存「{}」…", track.title));
         cx.notify();
 
         let win_handle = window.window_handle();
@@ -836,7 +841,7 @@ impl LxPureApp {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let resolved = resolve_playable_url(&sources, &track, preferred)?;
+                    let resolved = resolve_playable_url(&sources, &track, preferred, auto_fallback)?;
                     let local_file = stage_stream_file(&track.id, &resolved.url, &cache_dir)?;
                     let cover_path = track
                         .cover_path
@@ -2790,6 +2795,7 @@ impl Render for LxPureApp {
             .font_family("Microsoft YaHei UI")
             .child(self.render_title_bar(p, cx))
             .child(if self.karaoke_room.open {
+                self.schedule_karaoke_frame(_window, cx);
                 self.render_karaoke_room(p, cx)
             } else if self.full_player_open {
                 h_flex()

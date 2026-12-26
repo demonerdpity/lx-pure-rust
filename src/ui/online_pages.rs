@@ -647,6 +647,7 @@ impl LxPureApp {
         cx.notify();
 
         let sources = self.sources.clone();
+        let auto_fallback = self.library.auto_fallback_source;
         let downloads_dir = self.download_store.downloads_dir();
         let progress_shared: Arc<Mutex<Vec<(String, DownloadStatus, Option<AudioQuality>, f32, Option<String>)>>> =
             Arc::new(Mutex::new(Vec::new()));
@@ -665,7 +666,7 @@ impl LxPureApp {
                     preferred,
                     &downloads_dir,
                     |quality| {
-                        resolve_playable_url(&sources, &track, quality).map(|r| r.url)
+                        resolve_playable_url(&sources, &track, quality, auto_fallback).map(|r| r.url)
                     },
                     |status, resolved_q, frac| {
                         if let Ok(mut guard) = prog_worker.lock() {

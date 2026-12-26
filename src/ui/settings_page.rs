@@ -1472,26 +1472,15 @@ impl LxPureApp {
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.text_primary)
-                                            .child("pymss 显卡加速环境"),
+                                            .child("本机推理环境"),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(11.5))
                                             .text_color(p.text_tertiary)
                                             .child(match self.pymss_status.as_ref() {
-                                                Some(st) if st.installed => format!(
-                                                    "已就绪 · {} · CUDA {} · 占用 {}",
-                                                    st.gpu_name
-                                                        .as_deref()
-                                                        .unwrap_or("已检测到本机环境"),
-                                                    if st.cuda_ready { "可用" } else { "CPU" },
-                                                    format_bytes_mb(st.disk_bytes)
-                                                ),
-                                                Some(st) => format!(
-                                                    "未安装（GPU：{} · 可复用原桌面版 pymss 环境）",
-                                                    st.gpu_name.as_deref().unwrap_or("未检测到")
-                                                ),
-                                                None => "正在探测本机 GPU 与 pymss 环境…".to_string(),
+                                                Some(st) => format!("GPU {} · Inst_Main / CREPE v5 {}", if st.cuda_ready { "CUDA 可用" } else { "不可用" }, if st.onnx_ready { "已检测" } else { "请检查 Python 和模型目录" }),
+                                                None => "正在探测本机环境…".into(),
                                             }),
                                     ),
                             )
@@ -1535,13 +1524,13 @@ impl LxPureApp {
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.text_primary)
-                                            .child("优先使用本机电脑 AI (pymss GPU)"),
+                                            .child("使用本机 AI（GPU / CPU）"),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(11.5))
                                             .text_color(p.text_tertiary)
-                                            .child("开启后伴奏分离优先调用本机 GPU 常驻进程，无需排队等待云端"),
+                                            .child("关闭并保存即授权云端分离、上传原曲与同步。开启时仅在单独授权后上传分轨。"),
                                     ),
                             )
                             .child(Self::render_switch_pill(
@@ -1621,6 +1610,20 @@ impl LxPureApp {
                                     }))
                                     .child(KaraokePymssModel::DualityKara2.label()),
                             ),
+                    )
+                    .child(
+                        h_flex()
+                            .id("set-toggle-gpu")
+                            .cursor_pointer()
+                            .items_center()
+                            .justify_between()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.karaoke_config.use_pymss_gpu = !this.karaoke_config.use_pymss_gpu;
+                                this.karaoke_store.save_config(&this.karaoke_config);
+                                cx.notify();
+                            }))
+                            .child("优先使用 pymss GPU（关闭或不可用时用本机 CPU Inst_Main）")
+                            .child(Self::render_switch_pill(p, self.karaoke_config.use_pymss_gpu)),
                     )
                     .child(
                         h_flex()

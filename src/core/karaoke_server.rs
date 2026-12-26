@@ -541,10 +541,10 @@ fn encode_stereo_f32_to_wav(source: &Path, target: &Path) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
     let mut input = io::BufReader::new(
-        File::open(source).with_context(|| format!("无法打开 PCM：{}", source.display()))?,
+        super::karaoke_models::retry_sharing(|| File::open(source)).with_context(|| format!("无法打开 PCM：{}", source.display()))?,
     );
     let mut output = BufWriter::new(
-        File::create(target).with_context(|| format!("无法创建 WAV：{}", target.display()))?,
+        super::karaoke_models::retry_sharing(|| File::create(target)).with_context(|| format!("无法创建 WAV：{}", target.display()))?,
     );
     let mut header = Vec::with_capacity(44);
     header.extend_from_slice(b"RIFF");
@@ -1009,8 +1009,8 @@ mod tests {
         }
         let acc_pcm = dir.join("acc.pcm");
         let voc_pcm = dir.join("voc.pcm");
-        fs::write(&acc_pcm, &acc_bytes).unwrap();
-        fs::write(&voc_pcm, &voc_bytes).unwrap();
+        crate::core::karaoke_models::retry_sharing(|| fs::write(&acc_pcm, &acc_bytes)).unwrap();
+        crate::core::karaoke_models::retry_sharing(|| fs::write(&voc_pcm, &voc_bytes)).unwrap();
         let pitch_json = dir.join("pitch.json");
         let pitch_text = r#"{"version":4,"sample_rate":44100,"hop_ms":20,"bars":[]}"#;
         fs::write(&pitch_json, pitch_text).unwrap();

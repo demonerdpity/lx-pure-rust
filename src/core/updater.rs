@@ -9,10 +9,12 @@ use std::time::Duration;
 use url::Url;
 
 pub const REPO_OWNER: &str = "demonerdpity";
-pub const REPO_NAME: &str = "lx-pure-desktop";
+pub const REPO_NAME: &str = "lx-pure-rust";
+// Enable only once a separate, owned Rust channel is provisioned.
+const CHANNEL_ENABLED: bool = false;
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const USER_AGENT: &str = "LXPureDesk";
+const USER_AGENT: &str = "LXPureRust";
 const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_METADATA_BYTES: usize = 1_000_000;
 const MAX_REDIRECTS: u32 = 5;
@@ -69,11 +71,10 @@ fn parse_semver_part(part: &str) -> Option<u32> {
     part.parse().ok()
 }
 
-fn setup_installer_names(tag: &str) -> Option<[String; 2]> {
+fn setup_installer_names(tag: &str) -> Option<[String; 1]> {
     let (major, minor, patch) = parse_semver(tag)?;
     let version = format!("{major}.{minor}.{patch}");
     Some([
-        format!("LXPureDesk-{version}-Setup.exe"),
         format!("LXPureRust-{version}-Setup.exe"),
     ])
 }
@@ -288,6 +289,9 @@ pub fn check_latest_release(current_version: &str) -> UpdateCheckResult {
     if parse_semver(current_version).is_none() {
         return UpdateCheckResult::Unavailable("当前版本号无法识别。".to_string());
     }
+    if !CHANNEL_ENABLED {
+        return UpdateCheckResult::Unavailable("Rust 版尚未配置独立发布通道，在线更新已停用。".into());
+    }
     let unavailable_anomalous = || {
         UpdateCheckResult::Unavailable(
             "GitHub 返回的发布信息异常，请前往官方发布页查看。".to_string(),
@@ -360,6 +364,7 @@ where
     if !is_valid_installer_metadata(installer) {
         bail!("安装包信息无效，已拒绝下载。");
     }
+    if !CHANNEL_ENABLED { bail!("Rust 更新通道未启用"); }
     download_with_policy(installer, target_dir, on_progress, |current, location| {
         resolve_asset_redirect(current, location, &installer.tag, &installer.name)
     })
@@ -384,7 +389,7 @@ where
         let client = reqwest::blocking::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(15))
-            .user_agent("LXPureDeskUpdate")
+            .user_agent("LXPureRustUpdate")
             .no_gzip()
             .no_deflate()
             .build()
@@ -482,6 +487,7 @@ fn validate_release_page_url(url: &str) -> Result<()> {
 }
 
 pub fn open_release_page(url: &str) -> Result<()> {
+    if !CHANNEL_ENABLED { bail!("Rust 更新通道未启用"); }
     validate_release_page_url(url)?;
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -504,11 +510,10 @@ pub fn open_release_page(url: &str) -> Result<()> {
 }
 
 pub fn launch_installer(path: &Path) -> Result<()> {
-    let is_exe = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"));
-    if !is_exe || !path.is_file() {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let valid = name.strip_prefix("LXPureRust-").and_then(|s| s.strip_suffix("-Setup.exe"))
+        .is_some_and(|tag| is_setup_installer_name(tag, name));
+    if !CHANNEL_ENABLED || !valid || !path.is_file() {
         bail!("安装包文件无效，未启动安装程序。");
     }
     let mut command = std::process::Command::new(path);
@@ -590,7 +595,7 @@ mod tests {
     fn release_json(tag: &str, assets: Value) -> String {
         json!({
             "tag_name": tag,
-            "html_url": format!("https://github.com/demonerdpity/lx-pure-desktop/releases/tag/{tag}"),
+            "html_url": format!("https://github.com/demonerdpity/lx-pure-rust/releases/tag/{tag}"),
             "draft": false,
             "prerelease": false,
             "assets": assets,
@@ -631,13 +636,13 @@ mod tests {
         );
 
         let digest = format!("sha256:{}", "AB".repeat(32));
-        let url = "https://github.com/demonerdpity/lx-pure-desktop/releases/download/v0.6.12/LXPureDesk-0.6.12-Setup.exe";
+        let url = "https://github.com/demonerdpity/lx-pure-rust/releases/download/v0.6.12/LXPureRust-0.6.12-Setup.exe";
         let available = evaluate_release(
             "0.1.0",
             &release_json(
                 "v0.6.12",
                 json!([{
-                    "name": "LXPureDesk-0.6.12-Setup.exe",
+                    "name": "LXPureRust-0.6.12-Setup.exe",
                     "browser_download_url": url,
                     "size": 4096,
                     "digest": digest,
@@ -648,11 +653,11 @@ mod tests {
             available,
             UpdateCheckResult::Available {
                 tag: "v0.6.12".to_string(),
-                page_url: "https://github.com/demonerdpity/lx-pure-desktop/releases/tag/v0.6.12"
+                page_url: "https://github.com/demonerdpity/lx-pure-rust/releases/tag/v0.6.12"
                     .to_string(),
                 installer: ReleaseInstaller {
                     tag: "v0.6.12".to_string(),
-                    name: "LXPureDesk-0.6.12-Setup.exe".to_string(),
+                    name: "LXPureRust-0.6.12-Setup.exe".to_string(),
                     url: url.to_string(),
                     size: 4096,
                     sha256: "ab".repeat(32),
@@ -660,7 +665,7 @@ mod tests {
             }
         );
 
-        let rust_url = "https://github.com/demonerdpity/lx-pure-desktop/releases/download/v0.6.12/LXPureRust-0.6.12-Setup.exe";
+        let rust_url = "https://github.com/demonerdpity/lx-pure-rust/releases/download/v0.6.12/LXPureRust-0.6.12-Setup.exe";
         let available_rust = evaluate_release(
             "0.1.0",
             &release_json(
@@ -690,8 +695,8 @@ mod tests {
             &release_json(
                 "v0.6.12",
                 json!([{
-                    "name": "LXPureDesk-0.6.12-Setup.exe",
-                    "browser_download_url": "https://evil.example/LXPureDesk-0.6.12-Setup.exe",
+                    "name": "LXPureRust-0.6.12-Setup.exe",
+                    "browser_download_url": "https://evil.example/LXPureRust-0.6.12-Setup.exe",
                     "size": 4096,
                     "digest": digest,
                 }]),
@@ -703,7 +708,7 @@ mod tests {
             &release_json(
                 "v0.6.12",
                 json!([{
-                    "name": "LXPureDesk-0.6.12-Setup.exe",
+                    "name": "LXPureRust-0.6.12-Setup.exe",
                     "browser_download_url": url,
                     "size": 4096,
                 }]),
@@ -715,7 +720,7 @@ mod tests {
             &release_json(
                 "v0.6.12",
                 json!([{
-                    "name": "LXPureDesk-0.6.12-Setup.exe",
+                    "name": "LXPureRust-0.6.12-Setup.exe",
                     "browser_download_url": url,
                     "size": 0,
                     "digest": digest,
@@ -734,7 +739,7 @@ mod tests {
             "draft": true,
             "prerelease": false,
             "tag_name": "v9.9.9",
-            "html_url": "https://github.com/demonerdpity/lx-pure-desktop/releases/tag/v9.9.9",
+            "html_url": "https://github.com/demonerdpity/lx-pure-rust/releases/tag/v9.9.9",
             "assets": [],
         })
         .to_string();
@@ -749,9 +754,17 @@ mod tests {
     }
 
     #[test]
+    fn rejects_desktop_and_disabled_channel() {
+        let name = "LXPureDesk-1.2.3-Setup.exe";
+        assert!(!is_official_installer_url("v1.2.3", name, &format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/v1.2.3/{name}")));
+        assert!(!is_official_installer_url("v1.2.3", "LXPureRust-1.2.3-Setup.exe", "https://github.com/demonerdpity/lx-pure-desktop/releases/download/v1.2.3/LXPureRust-1.2.3-Setup.exe"));
+        assert!(matches!(check_latest_release("1.2.3"), UpdateCheckResult::Unavailable(msg) if msg.contains("未配置")));
+    }
+
+    #[test]
     fn official_installer_url_validation() {
-        let name = "LXPureDesk-0.6.12-Setup.exe";
-        let url = "https://github.com/demonerdpity/lx-pure-desktop/releases/download/v0.6.12/LXPureDesk-0.6.12-Setup.exe";
+        let name = "LXPureRust-0.6.12-Setup.exe";
+        let url = "https://github.com/demonerdpity/lx-pure-rust/releases/download/v0.6.12/LXPureRust-0.6.12-Setup.exe";
         assert!(is_official_installer_url("v0.6.12", name, url));
         assert!(is_official_installer_url(
             "0.6.12",
@@ -761,12 +774,12 @@ mod tests {
         assert!(is_official_installer_url(
             "v0.6.12",
             "LXPureRust-0.6.12-Setup.exe",
-            "https://github.com/demonerdpity/lx-pure-desktop/releases/download/v0.6.12/LXPureRust-0.6.12-Setup.exe"
+            "https://github.com/demonerdpity/lx-pure-rust/releases/download/v0.6.12/LXPureRust-0.6.12-Setup.exe"
         ));
         assert!(!is_official_installer_url("v0.6.13", name, url));
         assert!(!is_official_installer_url(
             "v0.6.12",
-            "LXPureDesk-0.6.12-Setup.exe.exe",
+            "LXPureRust-0.6.12-Setup.exe.exe",
             url
         ));
         assert!(!is_official_installer_url(
@@ -791,7 +804,7 @@ mod tests {
     #[test]
     fn asset_redirect_host_validation() {
         assert!(is_allowed_asset_redirect(
-            "https://github.com/demonerdpity/lx-pure-desktop/releases/download/v0.6.12/LXPureDesk-0.6.12-Setup.exe"
+            "https://github.com/demonerdpity/lx-pure-rust/releases/download/v0.6.12/LXPureRust-0.6.12-Setup.exe"
         ));
         assert!(is_allowed_asset_redirect(
             "https://release-assets.githubusercontent.com/github-production-release-asset/123/abc?sig=x"
@@ -816,26 +829,26 @@ mod tests {
     #[test]
     fn release_page_url_validation() {
         assert!(validate_release_page_url(
-            "https://github.com/demonerdpity/lx-pure-desktop/releases/tag/v0.6.12"
+            "https://github.com/demonerdpity/lx-pure-rust/releases/tag/v0.6.12"
         )
         .is_ok());
         assert!(
-            validate_release_page_url("https://github.com/demonerdpity/lx-pure-desktop/releases")
+            validate_release_page_url("https://github.com/demonerdpity/lx-pure-rust/releases")
                 .is_ok()
         );
         assert!(validate_release_page_url(
-            "http://github.com/demonerdpity/lx-pure-desktop/releases/tag/v0.6.12"
+            "http://github.com/demonerdpity/lx-pure-rust/releases/tag/v0.6.12"
         )
         .is_err());
         assert!(validate_release_page_url(
-            "https://evil.example/demonerdpity/lx-pure-desktop/releases"
+            "https://evil.example/demonerdpity/lx-pure-rust/releases"
         )
         .is_err());
         assert!(
             validate_release_page_url("https://github.com/other/repo/releases").is_err()
         );
         assert!(validate_release_page_url(
-            "https://github.com/demonerdpity/lx-pure-desktop/releases/tag/v0.6.12?x=1"
+            "https://github.com/demonerdpity/lx-pure-rust/releases/tag/v0.6.12?x=1"
         )
         .is_err());
     }
@@ -850,7 +863,7 @@ mod tests {
         ]);
         let installer = ReleaseInstaller {
             tag: "v1.2.3".into(),
-            name: "LXPureDesk-1.2.3-Setup.exe".into(),
+            name: "LXPureRust-1.2.3-Setup.exe".into(),
             url: format!("{base}/start"),
             size: payload.len() as u64,
             sha256: sha,
@@ -887,7 +900,7 @@ mod tests {
         let (base, handle) = spawn_http_server(vec![ok_response(&payload)]);
         let installer = ReleaseInstaller {
             tag: "v1.2.3".into(),
-            name: "LXPureDesk-1.2.3-Setup.exe".into(),
+            name: "LXPureRust-1.2.3-Setup.exe".into(),
             url: format!("{base}/file"),
             size: payload.len() as u64,
             sha256: "0".repeat(64),
@@ -921,7 +934,7 @@ mod tests {
         let (base, handle) = spawn_http_server(vec![ok_response(&payload)]);
         let installer = ReleaseInstaller {
             tag: "v1.2.3".into(),
-            name: "LXPureDesk-1.2.3-Setup.exe".into(),
+            name: "LXPureRust-1.2.3-Setup.exe".into(),
             url: format!("{base}/file"),
             size: 999,
             sha256: sha,
@@ -951,8 +964,8 @@ mod tests {
         let dir = temp_dir("download_metadata");
         let installer = ReleaseInstaller {
             tag: "v1.2.3".into(),
-            name: "LXPureDesk-1.2.3-Setup.exe".into(),
-            url: "https://evil.example/LXPureDesk-1.2.3-Setup.exe".into(),
+            name: "LXPureRust-1.2.3-Setup.exe".into(),
+            url: "https://evil.example/LXPureRust-1.2.3-Setup.exe".into(),
             size: 10,
             sha256: "0".repeat(64),
         };

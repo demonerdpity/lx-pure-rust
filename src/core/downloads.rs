@@ -267,6 +267,7 @@ fn download_to_file<F: FnMut(f32)>(
         }
     }
     file.flush().context("flush audio file")?;
+    ensure!(total.is_none_or(|len| len == transferred), "音频响应长度不一致");
     ensure!(transferred > 0, "audio response was empty");
     Ok(DownloadMeta {
         content_type,
@@ -470,10 +471,7 @@ fn find_cached_stream_file(cache_dir: &Path, hash: &str) -> Option<PathBuf> {
         if !name.starts_with(&prefix) {
             continue;
         }
-        if std::fs::metadata(&path)
-            .map(|meta| meta.len() > 0)
-            .unwrap_or(false)
-        {
+        if valid_cached_audio(&path) {
             return Some(path);
         }
     }
@@ -505,21 +503,33 @@ fn evict_stream_cache(cache_dir: &Path, keep_path: &Path, max_files: usize) {
             break;
         }
         if std::fs::remove_file(&path).is_ok() {
+            let _ = std::fs::remove_file(path.with_extension("size"));
             total -= 1;
         }
     }
 }
 
-/// Caches streamed online audio as `cache_dir/<fnv1a(track_id)>.<ext>` and prunes old entries.
-pub fn stage_stream_file(track_id: &str, url: &str, cache_dir: &Path) -> Result<PathBuf> {
-    std::fs::create_dir_all(cache_dir)
-        .with_context(|| format!("create stream cache dir {}", cache_dir.display()))?;
-    let hash = format!("{:016x}", fnv1a_64(track_id.as_bytes()));
-    if let Some(existing) = find_cached_stream_file(cache_dir, &hash) {
-        evict_stream_cache(cache_dir, &existing, MAX_STREAM_CACHE_FILES);
-        return Ok(clean_path(&existing));
-    }
+pub fn valid_cached_audio(path: &Path) -> bool {
+    let expected = std::fs::read_to_string(path.with_extension("size")).ok().and_then(|n| n.parse::<u64>().ok());
+    expected.is_some_and(|len| len > 0 && path.metadata().is_ok_and(|m| m.is_file() && m.len() == len))
+}
 
+fn cache_hash(track_id: &str, url: &str) -> String {
+    format!("{:016x}", fnv1a_64(format!("{track_id}\0{url}").as_bytes()))
+}
+
+/// Playback begins only after a full download and a successful decoder probe.
+pub fn stage_stream_file(track_id: &str, url: &str, cache_dir: &Path) -> Result<PathBuf> {
+    static PUBLISH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = PUBLISH.lock().unwrap_or_else(|e| e.into_inner());
+    std::fs::create_dir_all(cache_dir)?;
+    let hash = cache_hash(track_id, url);
+    if let Some(existing) = find_cached_stream_file(cache_dir, &hash) {
+        if probe_audio_duration_ms(&existing).is_some() {
+            evict_stream_cache(cache_dir, &existing, MAX_STREAM_CACHE_FILES);
+            return Ok(clean_path(&existing));
+        }
+    }
     let client = download_client()?;
     let part_path = cache_dir.join(format!("{hash}.part"));
     let _ = std::fs::remove_file(&part_path);
@@ -536,27 +546,15 @@ pub fn stage_stream_file(track_id: &str, url: &str, cache_dir: &Path) -> Result<
         &meta.magic,
     );
     let final_path = cache_dir.join(format!("{hash}.{extension}"));
-    if final_path.is_file()
-        && std::fs::metadata(&final_path)
-            .map(|meta| meta.len() > 0)
-            .unwrap_or(false)
-    {
-        let _ = std::fs::remove_file(&part_path);
-        evict_stream_cache(cache_dir, &final_path, MAX_STREAM_CACHE_FILES);
-        return Ok(clean_path(&final_path));
-    }
-    let _ = std::fs::remove_file(&final_path);
-    if std::fs::rename(&part_path, &final_path).is_err() {
-        let _ = std::fs::remove_file(&part_path);
-        if let Some(existing) = find_cached_stream_file(cache_dir, &hash) {
-            evict_stream_cache(cache_dir, &existing, MAX_STREAM_CACHE_FILES);
-            return Ok(clean_path(&existing));
-        }
-        bail!(
-            "failed to publish stream cache file {}",
-            final_path.display()
-        );
-    }
+    let mut guard = RemoveOnDrop { path: part_path.clone(), armed: true };
+    let probe = cache_dir.join(format!("{hash}.check.{extension}"));
+    std::fs::rename(part_path, &probe)?;
+    guard.path = probe.clone();
+    ensure!(probe_audio_duration_ms(&probe).is_some(), "在线缓存无法解码");
+    std::fs::rename(probe, &final_path)?;
+    guard.path = final_path.clone();
+    std::fs::write(final_path.with_extension("size"), meta.transferred.to_string())?;
+    guard.armed = false;
     evict_stream_cache(cache_dir, &final_path, MAX_STREAM_CACHE_FILES);
     Ok(clean_path(&final_path))
 }
@@ -972,7 +970,7 @@ mod tests {
         let url = format!("{base}/song");
 
         let first = stage_stream_file("wy_stream_1", &url, &cache).unwrap();
-        let expected_name = format!("{:016x}.wav", fnv1a_64(b"wy_stream_1"));
+        let expected_name = format!("{}.wav", cache_hash("wy_stream_1", &url));
         assert_eq!(
             first.file_name().and_then(|name| name.to_str()),
             Some(expected_name.as_str())
@@ -990,6 +988,9 @@ mod tests {
         // The second call reuses the cached file without another request.
         let second = stage_stream_file("wy_stream_1", &url, &cache).unwrap();
         assert_eq!(second, first);
+        assert_ne!(cache_hash("wy_stream_1", &url), cache_hash("wy_stream_1", "other"));
+        std::fs::write(&first, b"truncated").unwrap();
+        assert!(!valid_cached_audio(&first));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

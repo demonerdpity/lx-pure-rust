@@ -323,6 +323,7 @@ pub fn resolve_playable_url(
     sources: &[StoredSource],
     track: &Track,
     preferred: AudioQuality,
+    auto_fallback: bool,
 ) -> Result<ResolvedAudioUrl> {
     let enabled: Vec<&StoredSource> = sources.iter().filter(|source| source.enabled).collect();
     if enabled.is_empty() {
@@ -330,7 +331,7 @@ pub fn resolve_playable_url(
     }
 
     let mut candidates = vec![track.clone()];
-    for alternate in &track.alternates {
+    for alternate in track.alternates.iter().filter(|_| auto_fallback) {
         if candidates.len() >= 9 {
             break;
         }
@@ -340,6 +341,8 @@ pub fn resolve_playable_url(
         candidates.push(alternate.clone());
     }
 
+    let enabled: Vec<_> = enabled.into_iter().filter(|s| auto_fallback || s.supported_platforms.is_empty()
+        || s.supported_platforms.contains_key(track.source.code())).take(if auto_fallback { usize::MAX } else { 1 }).collect();
     let mut opened: Vec<Option<Result<(SandboxSession, SourceInitInfo), String>>> =
         (0..enabled.len()).map(|_| None).collect();
     let mut tried_any = false;
@@ -575,14 +578,14 @@ mod tests {
         source.supported_platforms = info.sources;
 
         let track = kw_track("42");
-        let resolved = resolve_playable_url(&[source.clone()], &track, AudioQuality::Q320k).unwrap();
+        let resolved = resolve_playable_url(&[source.clone()], &track, AudioQuality::Q320k, true).unwrap();
         assert_eq!(resolved.quality, AudioQuality::Q128k);
         assert_eq!(resolved.url, "https://cdn.example.com/kw/42/128k.mp3");
         assert_eq!(resolved.source_name, "KW 音源");
         assert_eq!(resolved.resolved_track, track);
 
         source.enabled = false;
-        let error = resolve_playable_url(&[source.clone()], &track, AudioQuality::Q320k).unwrap_err();
+        let error = resolve_playable_url(&[source.clone()], &track, AudioQuality::Q320k, true).unwrap_err();
         assert!(error.to_string().contains("未启用可用音源"));
 
         let alternate_script = r#"
@@ -598,7 +601,8 @@ mod tests {
         alternate.source = MusicSource::Wy;
         let mut primary = kw_track("42");
         primary.alternates = vec![alternate];
-        let resolved = resolve_playable_url(&[wy_source], &primary, AudioQuality::Flac).unwrap();
+        assert!(resolve_playable_url(&[wy_source.clone()], &primary, AudioQuality::Flac, false).is_err());
+        let resolved = resolve_playable_url(&[wy_source], &primary, AudioQuality::Flac, true).unwrap();
         assert_eq!(resolved.quality, AudioQuality::Flac);
         assert_eq!(resolved.url, "https://cdn.example.com/wy/999/flac.mp3");
         assert_eq!(resolved.source_name, "WY 音源");

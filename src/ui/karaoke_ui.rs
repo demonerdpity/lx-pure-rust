@@ -49,7 +49,15 @@ pub struct PitchTrailSample {
     pub verdict: PitchVerdict,
 }
 
+struct Recording(PathBuf);
+impl Drop for Recording {
+    fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+}
+
 pub struct KaraokeRoomState {
+    room_id: uuid::Uuid,
+    take_id: uuid::Uuid,
+    frame_pending: bool,
     pub open: bool,
     pub stage: KaraokeStage,
     pub track: Option<Track>,
@@ -77,7 +85,7 @@ pub struct KaraokeRoomState {
 
     // Singing session state
     pub session: Option<NativeKaraokeSession>,
-    pub rec_pcm_path: Option<PathBuf>,
+    rec_pcm_path: Option<Arc<Recording>>,
     pub sing_position_ms: u64,
     pub sing_duration_ms: u64,
     pub sing_is_playing: bool,
@@ -92,7 +100,7 @@ pub struct KaraokeRoomState {
     pub monitor_latency_ms: i32,
     pub monitor_hint: Option<String>,
 
-    // Live YIN pitch + scorer + 120Hz trail
+    // Live YIN pitch + scorer + frame-driven trail
     pub yin: YinPitchDetector,
     pub mic_ring: VecDeque<f32>,
     pub midi_window: VecDeque<f32>,
@@ -125,6 +133,9 @@ pub struct KaraokeRoomState {
 impl Default for KaraokeRoomState {
     fn default() -> Self {
         Self {
+            room_id: uuid::Uuid::new_v4(),
+            take_id: uuid::Uuid::new_v4(),
+            frame_pending: false,
             open: false,
             stage: KaraokeStage::Prepare,
             track: None,
@@ -219,11 +230,12 @@ impl LxPureApp {
         let sources = self.sources.clone();
         let downloads = self.downloads.clone();
         let preferred = self.library.preferred_quality;
+        let auto_fallback = self.library.auto_fallback_source;
         let cache_dir = self.download_store.stream_cache_dir();
         Arc::new(move |track: &Track| {
             if let Some(local) = track.local_path.as_deref() {
                 let p = PathBuf::from(local);
-                if p.is_file() {
+                if p.is_file() && (!p.starts_with(&cache_dir) || crate::core::downloads::valid_cached_audio(&p)) {
                     return Ok(p);
                 }
             }
@@ -233,7 +245,7 @@ impl LxPureApp {
             {
                 return Ok(PathBuf::from(&rec.file_path));
             }
-            let resolved = resolve_playable_url(&sources, track, preferred)?;
+            let resolved = resolve_playable_url(&sources, track, preferred, auto_fallback)?;
             stage_stream_file(&track.id, &resolved.url, &cache_dir)
         })
     }
@@ -270,7 +282,7 @@ impl LxPureApp {
         let resolver = self.build_karaoke_audio_resolver();
         self.karaoke_queue.enqueue_item(item.clone(), resolver);
         let cfg = self.karaoke_config.clone();
-        if cfg.is_configured() {
+        if cfg.cloud_allowed() {
             cx.background_executor()
                 .spawn(async move {
                     let _ = KaraokeServerClient::push_playlist_item(&cfg, &item);
@@ -294,7 +306,7 @@ impl LxPureApp {
         }
         let cfg = self.karaoke_config.clone();
         let key_owned = song_key.to_string();
-        if cfg.is_configured() {
+        if cfg.cloud_allowed() {
             cx.background_executor()
                 .spawn(async move {
                     let _ = KaraokeServerClient::delete_playlist_item(&cfg, &key_owned);
@@ -316,7 +328,7 @@ impl LxPureApp {
             let merged: Vec<KaraokePlaylistItem> = cx
                 .background_executor()
                 .spawn(async move {
-                    if cfg.is_configured() {
+                    if cfg.cloud_allowed() {
                         if let Ok(remote) = KaraokeServerClient::pull_playlist(&cfg, 0) {
                             if !remote.is_empty() {
                                 return store.merge_remote_playlist(remote);
@@ -408,7 +420,8 @@ impl LxPureApp {
         self.karaoke_room = room;
         cx.notify();
 
-        if need_lyrics {
+        let room_id = self.karaoke_room.room_id;
+        if need_lyrics && track.local_path.is_none() {
             let t_clone = track.clone();
             cx.spawn(async move |weak, cx| {
                 let fetched = cx
@@ -417,7 +430,7 @@ impl LxPureApp {
                     .await;
                 if let Some(lyrics) = fetched {
                     let _ = weak.update(cx, |this, cx| {
-                        if this.karaoke_room.open {
+                        if this.karaoke_room.open && this.karaoke_room.room_id == room_id {
                             this.karaoke_room.lyrics = lyrics;
                             cx.notify();
                         }
@@ -437,18 +450,15 @@ impl LxPureApp {
     pub(crate) fn close_karaoke_sessions(&mut self) {
         self.karaoke_room.session = None;
         self.karaoke_room.review = None;
-        if let Some(rec) = self.karaoke_room.rec_pcm_path.take() {
-            let _ = std::fs::remove_file(rec);
-        }
+        self.karaoke_room.take_id = uuid::Uuid::new_v4();
+        self.karaoke_room.frame_pending = false;
+        self.karaoke_room.saving_work = false;
+        self.karaoke_room.rec_pcm_path = None;
     }
 
     pub(crate) fn exit_karaoke_room(&mut self, cx: &mut Context<Self>) {
         self.close_karaoke_sessions();
-        if let Some(stems) = self.karaoke_room.stems.take() {
-            if let Some(tmp) = stems.temp_dir {
-                let _ = std::fs::remove_dir_all(tmp);
-            }
-        }
+        self.karaoke_room.stems = None;
         self.karaoke_room.open = false;
         cx.notify();
     }
@@ -464,6 +474,7 @@ impl LxPureApp {
         let Some(track) = self.karaoke_room.track.clone() else {
             return;
         };
+        let room_id = self.karaoke_room.room_id;
         let mode = self.karaoke_room.mode;
         let use_local_ai = self.karaoke_room.use_local_ai;
         let model = self.karaoke_room.pymss_model;
@@ -488,12 +499,12 @@ impl LxPureApp {
 
         std::thread::spawn(move || {
             let res = (|| -> anyhow::Result<PreparedKaraokeStems> {
-                let audio_path = resolver(&track)?;
+
                 let song_key = karaoke_song_key(&track.title, &track.artist);
                 let stem_key = karaoke_stem_key(&song_key, track.duration_ms);
                 match mode {
                     KaraokeMode::LocalFast => {
-                        prepare_local_fast(&audio_path, &stem_key, |frac, msg| {
+                        prepare_local_fast(&resolver(&track)?, &stem_key, |frac, msg| {
                             if let Ok(mut g) = p_worker.lock() {
                                 *g = (frac, msg.to_string());
                             }
@@ -502,7 +513,7 @@ impl LxPureApp {
                     KaraokeMode::AiFull => prepare_ai_stems(
                         &store,
                         &daemon,
-                        &audio_path,
+                        resolver.as_ref(),
                         &track,
                         force_regenerate,
                         Some(use_local_ai),
@@ -531,6 +542,7 @@ impl LxPureApp {
             let is_done = finished.is_some();
             let keep = weak
                 .update(cx, |this, cx| {
+                    if !this.karaoke_room.open || this.karaoke_room.room_id != room_id { return false; }
                     this.karaoke_room.prep_progress = frac;
                     this.karaoke_room.prep_message = msg;
                     if let Some(res) = finished {
@@ -541,7 +553,8 @@ impl LxPureApp {
                                 this.karaoke_room.prep_message = match stems.origin.as_str() {
                                     "local_fast" => "本地极速伴奏已就绪".to_string(),
                                     "cache" => "已命中本地 AI 伴奏缓存（秒开）".to_string(),
-                                    "local_ai" => "本机 GPU AI 伴奏与音高轨已就绪".to_string(),
+                                    "cpu_ai" => "本机 CPU Inst_Main + CREPE v5 已就绪".into(),
+                                    "local_ai" => "本机 GPU / CPU AI 伴奏与音高轨已就绪".to_string(),
                                     _ => "云端 AI 伴奏与音高轨已就绪".to_string(),
                                 };
                                 this.karaoke_room.stems = Some(stems);
@@ -553,8 +566,9 @@ impl LxPureApp {
                         }
                     }
                     cx.notify();
+                    true
                 })
-                .is_ok();
+                .unwrap_or(false);
             if !keep || is_done {
                 break;
             }
@@ -563,7 +577,7 @@ impl LxPureApp {
     }
 
     // -----------------------------------------------------------------------
-    // Singing Stage + 120Hz Smooth Poll Loop
+    // Singing Stage + frame-driven Smooth Poll Loop
     // -----------------------------------------------------------------------
 
     fn active_output_name(&self) -> String {
@@ -619,7 +633,7 @@ impl LxPureApp {
         };
         self.close_karaoke_sessions();
 
-        let rec_path = std::env::temp_dir().join(format!("lx_karaoke_rec_{}.pcm", now_ms()));
+        let rec_path = std::env::temp_dir().join(format!("lx_karaoke_rec_{}.pcm", self.karaoke_room.take_id));
         let session = match NativeKaraokeSession::open(
             &stems.acc_pcm,
             Some(&stems.voc_pcm),
@@ -642,7 +656,7 @@ impl LxPureApp {
 
         self.karaoke_room.sing_duration_ms = session.duration_ms();
         self.karaoke_room.sing_position_ms = 0;
-        self.karaoke_room.rec_pcm_path = Some(rec_path);
+        self.karaoke_room.rec_pcm_path = Some(Arc::new(Recording(rec_path)));
         self.karaoke_room.session = Some(session);
         self.apply_karaoke_monitor();
 
@@ -687,23 +701,24 @@ impl LxPureApp {
         self.karaoke_room.stage = KaraokeStage::Singing;
         cx.notify();
 
-        // High-refresh ~60/120Hz singing loop (16ms tick) for silky pitch canvas & live YIN scoring
-        cx.spawn(async move |weak, cx| loop {
-            cx.background_executor().timer(Duration::from_millis(16)).await;
-            let keep = weak
-                .update(cx, |this, cx| {
-                    if !this.karaoke_room.open || this.karaoke_room.stage != KaraokeStage::Singing {
-                        return false;
-                    }
+    }
+
+    pub(super) fn schedule_karaoke_frame(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        if self.karaoke_room.stage != KaraokeStage::Singing || self.karaoke_room.frame_pending { return; }
+        self.karaoke_room.frame_pending = true;
+        let take = self.karaoke_room.take_id;
+        let weak = cx.weak_entity();
+        window.on_next_frame(move |_, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                if this.karaoke_room.take_id != take { return; }
+                this.karaoke_room.frame_pending = false;
+                if this.karaoke_room.open && this.karaoke_room.stage == KaraokeStage::Singing {
                     this.tick_karaoke_singing(cx);
-                    true
-                })
-                .unwrap_or(false);
-            if !keep {
-                break;
-            }
-        })
-        .detach();
+                    cx.notify();
+                }
+            });
+        });
+        window.request_animation_frame();
     }
 
     fn tick_karaoke_singing(&mut self, cx: &mut Context<Self>) {
@@ -860,7 +875,7 @@ impl LxPureApp {
         if let Some(stems) = self.karaoke_room.stems.as_ref() {
             if let Ok(rev) = NativeKaraokeReviewSession::open(
                 &stems.acc_pcm,
-                self.karaoke_room.rec_pcm_path.as_deref(),
+                self.karaoke_room.rec_pcm_path.as_ref().map(|r| r.0.as_path()),
                 false,
                 self.karaoke_room.selected_playback_index,
             ) {
@@ -880,12 +895,12 @@ impl LxPureApp {
         self.karaoke_room.stage = KaraokeStage::Review;
         cx.notify();
 
-        // 150ms review poll loop
+        let take = self.karaoke_room.take_id;
         cx.spawn(async move |weak, cx| loop {
             cx.background_executor().timer(Duration::from_millis(150)).await;
             let keep = weak
                 .update(cx, |this, cx| {
-                    if !this.karaoke_room.open || this.karaoke_room.stage != KaraokeStage::Review {
+                    if this.karaoke_room.take_id != take || !this.karaoke_room.open || this.karaoke_room.stage != KaraokeStage::Review {
                         return false;
                     }
                     if let Some(rev) = this.karaoke_room.review.as_ref() {
@@ -931,7 +946,7 @@ impl LxPureApp {
             };
             let _ = self.karaoke_store.save_latency(profile.clone());
             let cfg = self.karaoke_config.clone();
-            if cfg.is_configured() {
+            if cfg.cloud_allowed() {
                 cx.background_executor()
                     .spawn(async move {
                         let _ = KaraokeServerClient::push_latency_profile(&cfg, &profile);
@@ -956,6 +971,7 @@ impl LxPureApp {
             cx.notify();
             return;
         };
+        let take = self.karaoke_room.take_id;
         self.karaoke_room.saving_work = true;
         self.status_toast = Some("正在混音并导出 44.1kHz WAV…".to_string());
         cx.notify();
@@ -1000,7 +1016,7 @@ impl LxPureApp {
                     let mut shifted_tmp: Option<PathBuf> = None;
                     let acc_src = if pitch_st != 0 {
                         let shifted = std::env::temp_dir()
-                            .join(format!("lx_karaoke_shift_{}.pcm", now_ms()));
+                            .join(format!("lx_karaoke_shift_{}.pcm", uuid::Uuid::new_v4()));
                         NativeKaraokeApi::global()?.pitch_shift_pcm(
                             &stems.acc_pcm,
                             &shifted,
@@ -1014,7 +1030,7 @@ impl LxPureApp {
 
                     let mix_res = mix_karaoke_to_wav(
                         &acc_src,
-                        &rec_path,
+                        &rec_path.0,
                         &target_wav,
                         acc_gain,
                         rec_gain,
@@ -1048,7 +1064,7 @@ impl LxPureApp {
                             local_audio_path: Some(target_wav.to_string_lossy().into_owned()),
                         };
                         let _ = store.save_record(record.clone());
-                        if cfg.is_configured() {
+                        if cfg.cloud_allowed() {
                             let _ = KaraokeServerClient::push_record(&cfg, &record);
                         }
                         return anyhow::Ok(Some((target_wav, Some(store.list_records(Some(&song_key))))));
@@ -1058,6 +1074,7 @@ impl LxPureApp {
                 .await;
 
             let _ = weak.update(cx, |this, cx| {
+                if this.karaoke_room.take_id != take { return; }
                 this.karaoke_room.saving_work = false;
                 match res {
                     Ok(Some((path, updated_records))) => {
@@ -1740,8 +1757,9 @@ impl LxPureApp {
                                     })
                                     .gap(px(4.))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.karaoke_room.mode = KaraokeMode::AiFull;
+                                        if this.karaoke_room.preparing { return; }
                                         this.karaoke_room.stems = None;
+                                        this.karaoke_room.mode = KaraokeMode::AiFull;
                                         this.karaoke_room.prep_error = None;
                                         cx.notify();
                                     }))
@@ -1779,8 +1797,9 @@ impl LxPureApp {
                                     })
                                     .gap(px(4.))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.karaoke_room.mode = KaraokeMode::LocalFast;
+                                        if this.karaoke_room.preparing { return; }
                                         this.karaoke_room.stems = None;
+                                        this.karaoke_room.mode = KaraokeMode::LocalFast;
                                         this.karaoke_room.prep_error = None;
                                         cx.notify();
                                     }))
@@ -1840,6 +1859,8 @@ impl LxPureApp {
                                                     rgb(0xFFFFFF)
                                                 })
                                                 .on_click(cx.listener(|this, _, _, cx| {
+                                                    if this.karaoke_room.preparing { return; }
+                                                    this.karaoke_room.stems = None;
                                                     this.karaoke_room.use_local_ai = true;
                                                     cx.notify();
                                                 }))
@@ -1865,6 +1886,8 @@ impl LxPureApp {
                                                     rgb(0xFFFFFF)
                                                 })
                                                 .on_click(cx.listener(|this, _, _, cx| {
+                                                    if this.karaoke_room.preparing { return; }
+                                                    this.karaoke_room.stems = None;
                                                     this.karaoke_room.use_local_ai = false;
                                                     cx.notify();
                                                 }))
@@ -1900,6 +1923,8 @@ impl LxPureApp {
                                                     .text_size(px(11.5))
                                                     .text_color(rgb(0xFFFFFF))
                                                     .on_click(cx.listener(|this, _, _, cx| {
+                                                        if this.karaoke_room.preparing { return; }
+                                                        this.karaoke_room.stems = None;
                                                         this.karaoke_room.pymss_model =
                                                             KaraokePymssModel::BsRoformerHyperAceV2;
                                                         cx.notify();
@@ -1926,6 +1951,8 @@ impl LxPureApp {
                                                     .text_size(px(11.5))
                                                     .text_color(rgb(0xFFFFFF))
                                                     .on_click(cx.listener(|this, _, _, cx| {
+                                                        if this.karaoke_room.preparing { return; }
+                                                        this.karaoke_room.stems = None;
                                                         this.karaoke_room.pymss_model =
                                                             KaraokePymssModel::DualityKara2;
                                                         cx.notify();
@@ -2098,7 +2125,7 @@ impl LxPureApp {
             .into_any_element()
     }
 
-    /// 60/120Hz native GPUI GPU-accelerated vector pitch canvas.
+    /// frame-driven native GPUI GPU-accelerated vector pitch canvas.
     fn render_pitch_canvas(&self) -> AnyElement {
         let room = &self.karaoke_room;
         let pos_ms = room.sing_position_ms;
@@ -3362,5 +3389,25 @@ impl LxPureApp {
                     ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reopened_room_and_recording_have_independent_lifetimes() {
+        let a = KaraokeRoomState::default();
+        let b = KaraokeRoomState::default();
+        assert_ne!(a.room_id, b.room_id);
+        assert_ne!(a.take_id, b.take_id);
+        let path = std::env::temp_dir().join(format!("{}.pcm", a.take_id));
+        std::fs::write(&path, b"recording").unwrap();
+        let old = Arc::new(Recording(path.clone()));
+        let export = old.clone();
+        drop(old);
+        assert!(path.is_file());
+        drop(export);
+        assert!(!path.exists());
     }
 }

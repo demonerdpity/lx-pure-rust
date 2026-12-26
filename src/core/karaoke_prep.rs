@@ -16,8 +16,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::karaoke_models::{
     KaraokeLocalStore, KaraokePlaylistItem, KaraokePymssModel, KaraokeQueueItemStatus,
-    KaraokeQueueProgress, KaraokeServerConfig, PitchTrack, extract_local_pitch_track,
-    karaoke_song_key, karaoke_stem_key, separate_mid_side_pcm, smooth_pitch_track,
+    KaraokeQueueProgress, KaraokeServerConfig, PitchTrack,
+    karaoke_song_key, karaoke_stem_key, separate_mid_side_pcm,
 };
 use super::karaoke_server::KaraokeServerClient;
 use super::models::Track;
@@ -26,7 +26,7 @@ use crate::native::karaoke::NativeKaraokeApi;
 const SAMPLE_RATE: i32 = 44_100;
 const CHANNELS: i32 = 2;
 const WARM_DAEMON_IDLE_SECONDS: u64 = 60;
-const BRIDGE_SCRIPT_NAME: &str = "pymss_bridge.py";
+const BRIDGE_SCRIPT_NAME: &str = "lx_rust_pymss_bridge.py";
 const READY_MARKER: &str = "pymss-cu128.ready";
 const PYMSS_BRIDGE_SCRIPT: &str = include_str!("../../assets/pymss_bridge.py");
 const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(180);
@@ -36,7 +36,6 @@ const CLOUD_POLL_LIMIT: u32 = 240;
 const CLOUD_POLL_DELAY: Duration = Duration::from_millis(1500);
 const SOURCE_LOCAL_AI: &str = "local_ai";
 const SOURCE_CLOUD_AI: &str = "cloud_ai";
-const NOT_CONFIGURED_MESSAGE: &str = "请先安装本机 pymss GPU 选装包或在设置中配置 K 歌服务端";
 
 // ---------------------------------------------------------------------------
 // pymss add-on probe
@@ -44,6 +43,7 @@ const NOT_CONFIGURED_MESSAGE: &str = "请先安装本机 pymss GPU 选装包或�
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PymssAddonStatus {
+    pub onnx_ready: bool,
     pub installed: bool,
     pub addon_dir: PathBuf,
     pub python_path: PathBuf,
@@ -178,7 +178,7 @@ pub fn probe_pymss_status(store: &KaraokeLocalStore) -> PymssAddonStatus {
     let cuda_ready = installed && check_cuda_ready(&python_path);
     let gpu_name = detect_nvidia_gpu_name();
     let disk_bytes = directory_bytes(&addon_dir);
-    PymssAddonStatus { installed, addon_dir, python_path, gpu_name, cuda_ready, disk_bytes }
+    PymssAddonStatus { onnx_ready: onnx("probe", store.root_dir()).is_ok(), installed, addon_dir, python_path, gpu_name, cuda_ready, disk_bytes }
 }
 
 // ---------------------------------------------------------------------------
@@ -537,6 +537,8 @@ pub struct PreparedKaraokeStems {
     /// `"local_fast"`, `"cache"`, `"local_ai"` or `"cloud_ai"`.
     pub origin: String,
     pub temp_dir: Option<PathBuf>,
+    lease: Option<Arc<Scratch>>,
+    pin: Option<Arc<Mutex<()>>>,
 }
 
 fn now_ms() -> u64 {
@@ -649,209 +651,159 @@ where
         voc_pcm,
         pitch_track: PitchTrack { version: 2, ..PitchTrack::default() },
         origin: "local_fast".to_string(),
+        pin: None,
+        lease: Some(Arc::new(Scratch(temp_dir.clone()))),
         temp_dir: Some(temp_dir),
     })
 }
 
-/// Full AI stem preparation: local AI cache -> cloud cache -> local pymss GPU -> cloud prepare.
-#[allow(clippy::too_many_arguments)]
-pub fn prepare_ai_stems<F>(
-    store: &KaraokeLocalStore,
-    daemon: &PymssWarmDaemon,
-    audio_path: &Path,
-    track: &Track,
-    force_regenerate: bool,
-    override_use_local_ai: Option<bool>,
-    override_model: Option<KaraokePymssModel>,
-    override_auto_upload: Option<bool>,
-    mut on_progress: F,
-) -> Result<PreparedKaraokeStems>
-where
-    F: FnMut(f32, &str),
-{
-    let config = store.load_config();
-    let use_local_ai = override_use_local_ai.unwrap_or(config.use_local_ai_compute);
-    let model = override_model.unwrap_or_else(|| config.resolved_pymss_model());
-    let auto_upload = override_auto_upload.unwrap_or(config.auto_upload_local_stems);
-    let song_key = karaoke_song_key(&track.title, &track.artist);
-    let stem_key = karaoke_stem_key(&song_key, track.duration_ms);
-    let duration_sec = track.duration_ms / 1000;
-    let cache_dir = store.stem_cache_path(&stem_key);
-    let acc_pcm = cache_dir.join("acc.pcm");
-    let voc_pcm = cache_dir.join("voc.pcm");
-    let pitch_json = cache_dir.join("pitch.json");
+const ONNX_SCRIPT: &str = include_str!("../../assets/local_onnx.py");
+const CPU_MODEL: &str = "Inst_Main";
 
-    on_progress(0.0, "检查本地伴奏缓存…");
-    if force_regenerate {
-        store.delete_stem_cache(&stem_key);
-    }
-
-    if !force_regenerate && store.is_valid_ai_stem_cache(&stem_key) {
-        if let Ok(cached) = load_pitch_track(&pitch_json) {
-            let pitch_track = if cached.version < 2 {
-                let smoothed = smooth_pitch_track(cached);
-                let _ = write_pitch_track(&pitch_json, &smoothed);
-                smoothed
-            } else {
-                cached
-            };
-            touch_cache_dir(&cache_dir);
-            on_progress(1.0, "已加载本地伴奏缓存");
-            return Ok(PreparedKaraokeStems {
-                stem_key,
-                acc_pcm,
-                voc_pcm,
-                pitch_track,
-                origin: "cache".to_string(),
-                temp_dir: None,
-            });
-        }
-    }
-
-    if config.is_configured() && !force_regenerate {
-        on_progress(0.04, "查询云端伴奏缓存…");
-        let cloud_ready = KaraokeServerClient::check_stem(&config, &stem_key)
-            .map(|check| check.ready)
-            .unwrap_or(false);
-        if cloud_ready {
-            let downloaded = {
-                let mut mapped = |fraction: f32, message: &str| {
-                    on_progress(0.08 + fraction.clamp(0.0, 1.0) * 0.92, message);
-                };
-                download_cloud_stems(&config, &stem_key, store, &mut mapped)
-            };
-            if let Ok((acc_pcm, voc_pcm, pitch_track)) = downloaded {
-                return Ok(PreparedKaraokeStems {
-                    stem_key,
-                    acc_pcm,
-                    voc_pcm,
-                    pitch_track,
-                    origin: SOURCE_CLOUD_AI.to_string(),
-                    temp_dir: None,
-                });
-            }
-        }
-    }
-
-    if use_local_ai && pymss_installed(&store.pymss_addon_dir()) {
-        return prepare_local_ai_stems(
-            store,
-            daemon,
-            audio_path,
-            &song_key,
-            &stem_key,
-            duration_sec,
-            model,
-            &config,
-            auto_upload,
-            &mut on_progress,
-        );
-    }
-
-    if config.is_configured() {
-        return prepare_cloud_stems(
-            store,
-            &config,
-            audio_path,
-            &song_key,
-            &stem_key,
-            duration_sec,
-            force_regenerate,
-            &mut on_progress,
-        );
-    }
-
-    bail!("{NOT_CONFIGURED_MESSAGE}")
+fn onnx(mode: &str, work: &Path) -> Result<()> {
+    let base = std::env::current_exe()?.parent().context("无法定位程序目录")?.to_owned();
+    let models = std::env::var_os("LX_ONNX_MODELS").map(PathBuf::from).unwrap_or_else(|| base.join("models"));
+    let python = std::env::var_os("LX_ONNX_PYTHON").map(PathBuf::from).unwrap_or_else(|| {
+        let bundled = base.join("python/python.exe");
+        if bundled.is_file() { bundled } else { PathBuf::from("python") }
+    });
+    ensure!(models.join("crepe_small.onnx").is_file() && (mode == "pitch" || models.join("Inst_Main.onnx").is_file()), "缺少本地 ONNX 模型：{}", models.display());
+    let mut cmd = hidden_command(&python);
+    cmd.args(["-I", "-B", "-X", "utf8", "-c", ONNX_SCRIPT, mode]).arg(models).arg(work);
+    let timeout = Duration::from_secs(if mode == "probe" { 20 } else { 3600 });
+    let (ok, detail) = run_capture_with_timeout(cmd, timeout).context("无法运行本机 ONNX，请检查 LX_ONNX_PYTHON 和依赖或推理超时")?;
+    ensure!(ok, "ONNX 推理失败：{}", detail.trim());
+    Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn prepare_local_ai_stems(
-    store: &KaraokeLocalStore,
-    daemon: &PymssWarmDaemon,
-    audio_path: &Path,
-    song_key: &str,
-    stem_key: &str,
-    duration_sec: u64,
-    model: KaraokePymssModel,
-    config: &KaraokeServerConfig,
-    auto_upload: bool,
-    on_progress: &mut dyn FnMut(f32, &str),
-) -> Result<PreparedKaraokeStems> {
-    let cache_dir = store.stem_cache_dir(stem_key);
-    let acc_pcm = cache_dir.join("acc.pcm");
-    let voc_pcm = cache_dir.join("voc.pcm");
-    let pitch_json = cache_dir.join("pitch.json");
-    let orig_pcm = cache_dir.join("orig.pcm");
-
-    on_progress(0.06, "读取并解码本曲音频…");
-    let result = (|| -> Result<PitchTrack> {
-        NativeKaraokeApi::global()?.decode_to_pcm(audio_path, &orig_pcm, SAMPLE_RATE, CHANNELS)?;
-        on_progress(0.12, &format!("启动 pymss GPU（{}）…", model.short_label()));
-        {
-            let mut separation_progress = |fraction: f32, message: &str| {
-                on_progress(0.14 + fraction.clamp(0.0, 1.0) * 0.66, message);
-            };
-            daemon.separate(store, &orig_pcm, &acc_pcm, &voc_pcm, model, &mut separation_progress)?;
-        }
-        on_progress(0.82, "提取参考音高曲线…");
-        let pitch = extract_local_pitch_track(&voc_pcm, CHANNELS as usize, Some(&acc_pcm))?;
-        write_pitch_track(&pitch_json, &pitch)?;
-        Ok(pitch)
-    })();
-    let _ = fs::remove_file(&orig_pcm);
-    let pitch_track = match result {
-        Ok(pitch) => pitch,
-        Err(error) => {
-            remove_cache_files(&cache_dir, &[&acc_pcm, &voc_pcm, &pitch_json]);
-            return Err(error.context("本机 AI 伴奏准备失败"));
-        }
-    };
-
-    fs::write(cache_dir.join("source.txt"), SOURCE_LOCAL_AI)?;
-    fs::write(cache_dir.join("model.txt"), model.catalog_name())?;
-
-    if auto_upload && config.is_configured() {
-        on_progress(0.88, "上传伴奏到云端缓存…");
-        let model_tag = format!("pc_{}", model.catalog_name());
-        let upload_result = {
-            let mut upload_progress = |fraction: f32, message: &str| {
-                on_progress(0.88 + fraction.clamp(0.0, 1.0) * 0.11, message);
-            };
-            KaraokeServerClient::upload_stems_to_server(
-                config,
-                stem_key,
-                song_key,
-                duration_sec,
-                &acc_pcm,
-                &voc_pcm,
-                &pitch_json,
-                &model_tag,
-                &mut upload_progress,
-            )
-        };
-        match upload_result {
-            Ok(()) => on_progress(1.0, "本机已就绪，已同步云端缓存"),
-            Err(error) => on_progress(1.0, &format!("本机已就绪（云端同步失败：{error:#}）")),
-        }
+fn validate_stems(dir: &Path, key: &str, cfg: &KaraokeServerConfig) -> Result<PreparedKaraokeStems> {
+    let source = fs::read_to_string(dir.join("source.txt"))?;
+    let model = fs::read_to_string(dir.join("model.txt"))?;
+    let matches = if cfg.use_local_ai_compute {
+        source.trim() == SOURCE_LOCAL_AI && (model.trim() == CPU_MODEL ||
+            (cfg.use_pymss_gpu && model.trim() == cfg.resolved_pymss_model().catalog_name()))
     } else {
-        on_progress(1.0, "本机 AI 伴奏已就绪");
+        cfg.cloud_allowed() && source.trim() == SOURCE_CLOUD_AI && model.trim() == "cloud-v5"
+    };
+    ensure!(matches, "缓存模型不匹配");
+    let acc_pcm = dir.join("acc.pcm");
+    let voc_pcm = dir.join("voc.pcm");
+    let len = fs::metadata(&acc_pcm)?.len();
+    ensure!(acc_pcm.is_file() && voc_pcm.is_file() && len > 0 && len % 8 == 0 && len == fs::metadata(&voc_pcm)?.len(), "PCM 轨道长度无效");
+    let pitch_track = load_pitch_track(&dir.join("pitch.json"))?;
+    ensure!(pitch_track.version == 5 && pitch_track.sample_rate == 44100 && pitch_track.hop_ms == 20 && pitch_track.bars.iter().all(|b| b.start_ms < b.end_ms && (0.0..=127.0).contains(&b.midi)), "需要有效的 v5 音高轨");
+    Ok(PreparedKaraokeStems { stem_key: key.into(), acc_pcm, voc_pcm, pitch_track, origin: "cache".into(), temp_dir: None, lease: None, pin: None })
+}
+
+pub(super) fn cached_stems(store: &KaraokeLocalStore, key: &str, cfg: &KaraokeServerConfig) -> Result<PreparedKaraokeStems> {
+    let root = store.stem_cache_path(key);
+    let dir = match fs::read_to_string(root.join("current")) {
+        Ok(id) => root.join(uuid::Uuid::parse_str(&id)?.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => root,
+        Err(e) => return Err(e.into()),
+    };
+    validate_stems(&dir, key, cfg)
+}
+
+#[derive(Debug)]
+struct Scratch(PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) { if !self.0.as_os_str().is_empty() { let _ = fs::remove_dir_all(&self.0); } }
+}
+
+// Both the UI and FIFO take the same per-song lock before resolving any audio.
+pub(super) fn cache_busy(dir: &Path) -> bool {
+    JOBS.lock().unwrap_or_else(|e| e.into_inner()).get(dir).is_some_and(|v| v.strong_count() > 0)
+}
+
+static JOBS: std::sync::LazyLock<Mutex<HashMap<PathBuf, std::sync::Weak<Mutex<()>>>>> = std::sync::LazyLock::new(Default::default);
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_ai_stems(
+    store: &KaraokeLocalStore, daemon: &PymssWarmDaemon,
+    resolve: &dyn Fn(&Track) -> Result<PathBuf>, track: &Track, force: bool,
+    local: Option<bool>, model: Option<KaraokePymssModel>, upload: Option<bool>,
+    mut progress: impl FnMut(f32, &str),
+) -> Result<PreparedKaraokeStems> {
+    let song = karaoke_song_key(&track.title, &track.artist);
+    let key = karaoke_stem_key(&song, track.duration_ms);
+    let root = store.stem_cache_path(&key);
+    let job = {
+        let mut jobs = JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        jobs.retain(|_, v| v.strong_count() > 0);
+        let lock = jobs.get(&root).and_then(|w| w.upgrade()).unwrap_or_default();
+        jobs.insert(root.clone(), Arc::downgrade(&lock));
+        lock
+    };
+    let _guard = job.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = store.load_config();
+    if let Some(local) = local { cfg.use_local_ai_compute = local; }
+    let model = model.unwrap_or_else(|| cfg.resolved_pymss_model());
+    cfg.pymss_model = match model { KaraokePymssModel::BsRoformerHyperAceV2 => "BS_ROFORMER_HYPERACE_V2", KaraokePymssModel::DualityKara2 => "DUALITY_KARA2" }.into();
+    if !force && let Ok(mut found) = cached_stems(store, &key, &cfg) {
+        touch_cache_dir(&root);
+        progress(1.0, "已加载本地伴奏缓存");
+        found.pin = Some(job.clone());
+        return Ok(found);
     }
-    touch_cache_dir(&cache_dir);
-    let _ = store.prune_stems_cache(MAX_STEM_CACHE_BYTES, [stem_key]);
-    Ok(PreparedKaraokeStems {
-        stem_key: stem_key.to_string(),
-        acc_pcm,
-        voc_pcm,
-        pitch_track,
-        origin: SOURCE_LOCAL_AI.to_string(),
-        temp_dir: None,
-    })
+    ensure!(cfg.use_local_ai_compute || cfg.cloud_allowed(), "请先在设置中明确启用并配置云端 AI");
+    let id = uuid::Uuid::new_v4().to_string();
+    let work = root.join(&id);
+    fs::create_dir_all(&work)?;
+    let mut scratch = Scratch(work.clone());
+    let duration = track.duration_ms / 1000;
+    let (source, tag) = if cfg.use_local_ai_compute {
+        let audio = resolve(track)?;
+        ensure!(audio.is_file(), "输入音频不存在：{}", audio.display());
+        let orig = work.join("orig.pcm");
+        progress(0.06, "解码本曲音频…");
+        NativeKaraokeApi::global()?.decode_to_pcm(&audio, &orig, SAMPLE_RATE, CHANNELS)?;
+        let addon = store.pymss_addon_dir();
+        let gpu = cfg.use_pymss_gpu && pymss_installed(&addon) && check_cuda_ready(&python_executable(&addon)) &&
+            daemon.separate(store, &orig, &work.join("acc.pcm"), &work.join("voc.pcm"), model,
+                &mut |f, msg| progress(0.1 + f * 0.7, msg)).is_ok();
+        if gpu {
+            progress(0.82, "CREPE Small v5 参考音高…");
+            onnx("pitch", &work)?;
+        } else {
+            progress(0.12, "本机 CPU：Inst_Main 分离与 CREPE Small v5 音高…");
+            onnx("cpu", &work)?;
+        }
+        ensure!(fs::metadata(&orig)?.len() == fs::metadata(work.join("voc.pcm"))?.len(), "分离结果长度与原曲不符");
+        fs::remove_file(orig)?;
+        (SOURCE_LOCAL_AI, if gpu { model.catalog_name() } else { CPU_MODEL })
+    } else {
+        prepare_cloud_stems(&work, &cfg, &|| resolve(track), &song, &key, duration, force, &mut progress)?;
+        (SOURCE_CLOUD_AI, "cloud-v5")
+    };
+    fs::write(work.join("source.txt"), source)?;
+    fs::write(work.join("model.txt"), tag)?;
+    let mut prepared = validate_stems(&work, &key, &cfg)?;
+    // Publish one pointer, never replace open PCM files or discard the previous generation on failure.
+    let next = work.join("next");
+    fs::write(&next, id)?;
+
+    super::karaoke_models::retry_sharing(|| fs::rename(&next, root.join("current")))?;
+    scratch.0.clear();
+    let _ = fs::write(root.join("source.txt"), source);
+    let _ = store.prune_stems_cache(MAX_STEM_CACHE_BYTES, [&key]);
+    prepared.pin = Some(job.clone());
+    prepared.origin = if tag == CPU_MODEL { "cpu_ai" } else { source }.into();
+    if cfg.use_local_ai_compute && cfg.auto_upload_local_stems && upload.unwrap_or(true) && cfg.is_configured() {
+        if let Err(e) = KaraokeServerClient::upload_stems_to_server(&cfg, &key, &song, duration,
+            &prepared.acc_pcm, &prepared.voc_pcm, &work.join("pitch.json"), &format!("pc_{tag}"), &mut progress) {
+            progress(1.0, &format!("本机已就绪，上传失败：{e}"));
+            return Ok(prepared);
+        }
+    }
+    progress(1.0, "AI 伴奏已就绪");
+    Ok(prepared)
 }
 
 fn prepare_cloud_stems(
-    store: &KaraokeLocalStore,
+    cache_dir: &Path,
     config: &KaraokeServerConfig,
-    audio_path: &Path,
+    resolve: &dyn Fn() -> Result<PathBuf>,
     song_key: &str,
     stem_key: &str,
     duration_sec: u64,
@@ -873,7 +825,7 @@ fn prepare_cloud_stems(
             stem_key,
             song_key,
             duration_sec,
-            audio_path,
+            &resolve()?,
             force_regenerate,
         )
         .context("上传音频到云端失败")?;
@@ -918,7 +870,7 @@ fn prepare_cloud_stems(
         let mut mapped = |fraction: f32, message: &str| {
             on_progress(0.72 + fraction.clamp(0.0, 1.0) * 0.27, message);
         };
-        download_cloud_stems(config, stem_key, store, &mut mapped)
+        download_cloud_stems(config, stem_key, cache_dir, &mut mapped)
     };
     let (acc_pcm, voc_pcm, pitch_track) = downloaded.context("云端 AI 伴奏准备失败")?;
     on_progress(1.0, "云端 AI 伴奏就绪");
@@ -929,16 +881,17 @@ fn prepare_cloud_stems(
         pitch_track,
         origin: SOURCE_CLOUD_AI.to_string(),
         temp_dir: None,
+        lease: None,
+        pin: None,
     })
 }
 
 fn download_cloud_stems(
     config: &KaraokeServerConfig,
     stem_key: &str,
-    store: &KaraokeLocalStore,
+    cache_dir: &Path,
     on_progress: &mut dyn FnMut(f32, &str),
 ) -> Result<(PathBuf, PathBuf, PitchTrack)> {
-    let cache_dir = store.stem_cache_dir(stem_key);
     let acc_pcm = cache_dir.join("acc.pcm");
     let voc_pcm = cache_dir.join("voc.pcm");
     let pitch_json = cache_dir.join("pitch.json");
@@ -968,7 +921,7 @@ fn download_cloud_stems(
     };
     fs::write(cache_dir.join("source.txt"), SOURCE_CLOUD_AI)?;
     touch_cache_dir(&cache_dir);
-    let _ = store.prune_stems_cache(MAX_STEM_CACHE_BYTES, [stem_key]);
+
     on_progress(1.0, "云端 AI 伴奏已就绪");
     Ok((acc_pcm, voc_pcm, pitch_track))
 }
@@ -1055,7 +1008,7 @@ impl KaraokeQueueManager {
                         detail: "本机已就绪".to_string(),
                     },
                 );
-            } else if item.stem_ready {
+            } else if item.stem_ready && self.store.load_config().cloud_allowed() {
                 statuses.insert(
                     stem_key,
                     KaraokeQueueProgress {
@@ -1064,6 +1017,8 @@ impl KaraokeQueueManager {
                         detail: "云端已就绪".to_string(),
                     },
                 );
+            } else if statuses.get(&stem_key).is_some_and(|s| matches!(s.status, KaraokeQueueItemStatus::ReadyCloud | KaraokeQueueItemStatus::ReadyLocal)) {
+                statuses.remove(&stem_key);
             }
         }
     }
@@ -1124,6 +1079,39 @@ impl KaraokeQueueManager {
         }
         self.daemon.shutdown();
     }
+}
+
+/// Offline integration check, before any UI, network or user store initialization.
+pub fn smoke_local_onnx() -> Result<()> {
+    let scratch = Scratch(std::env::temp_dir().join(format!("lx-smoke-{}", uuid::Uuid::new_v4())));
+    fs::create_dir(&scratch.0)?;
+    let store = KaraokeLocalStore::new(&scratch.0);
+    store.save_config(&KaraokeServerConfig { use_pymss_gpu: false, ..Default::default() });
+    let track = Track { title: "offline test".into(), duration_ms: 2000, ..Default::default() };
+    let wav = scratch.0.join("tone.wav");
+    let mut bytes = b"RIFF".to_vec();
+    bytes.extend(176436u32.to_le_bytes());
+    bytes.extend(b"WAVEfmt ");
+    for field in [16u32, 65537, 44100, 88200, 1048578] { bytes.extend(field.to_le_bytes()); }
+    bytes.extend(b"data");
+    bytes.extend(176400u32.to_le_bytes());
+    for i in 0..88200 {
+        let phase = std::f32::consts::TAU * 220.0 * i as f32 / 44100.0;
+        bytes.extend(((phase.sin() * 8000.0) as i16).to_le_bytes());
+    }
+    fs::write(&wav, bytes)?;
+    let daemon = PymssWarmDaemon::new();
+    let run = |force, resolver: &dyn Fn(&Track) -> Result<PathBuf>| {
+        prepare_ai_stems(&store, &daemon, resolver, &track, force, None, None, None, |_, _| {})
+    };
+    let first = run(false, &|_| Ok(wav.clone()))?;
+    ensure!(first.origin == "cpu_ai" && first.pitch_track.version == 5 && fs::metadata(&first.acc_pcm)?.len() == 88200 * 8, "invalid CPU inference");
+    let second = run(true, &|_| Ok(wav.clone()))?;
+    ensure!(first.acc_pcm != second.acc_pcm && first.acc_pcm.is_file(), "active generation lost");
+    ensure!(run(true, &|_| bail!("fixture error")).is_err(), "forced error expected");
+    let hit = run(false, &|_| bail!("cache miss"))?;
+    ensure!(hit.acc_pcm == second.acc_pcm && hit.origin == "cache", "cache switch failed");
+    Ok(())
 }
 
 fn queue_stem_key(item: &KaraokePlaylistItem) -> String {
@@ -1194,7 +1182,7 @@ fn mark_item_stem_ready(store: &KaraokeLocalStore, item: &KaraokePlaylistItem) {
         updated
     };
     let config = store.load_config();
-    if config.is_configured() {
+    if config.cloud_allowed() {
         let _ = KaraokeServerClient::push_playlist_item(&config, &updated);
     }
 }
@@ -1255,25 +1243,6 @@ fn run_queue_preparation(
     stem_key: &str,
     resolve_audio: &AudioResolver,
 ) -> Result<(KaraokeQueueItemStatus, String)> {
-    let config = store.load_config();
-    if store.is_valid_ai_stem_cache(stem_key) {
-        return Ok((KaraokeQueueItemStatus::ReadyLocal, "本机已就绪".to_string()));
-    }
-    if config.is_configured()
-        && KaraokeServerClient::check_stem(&config, stem_key)
-            .map(|check| check.ready)
-            .unwrap_or(false)
-    {
-        return Ok((KaraokeQueueItemStatus::ReadyCloud, "云端已就绪".to_string()));
-    }
-    update_status_if_present(
-        statuses,
-        stem_key,
-        KaraokeQueueItemStatus::Preparing,
-        0.04,
-        "查找本曲音频…",
-    );
-    let audio_path = resolve_audio(track).context("无法获取本曲音频文件")?;
     let mut progress = |fraction: f32, message: &str| {
         let mapped = 0.06 + fraction.clamp(0.0, 1.0) * 0.93;
         update_status_if_present(
@@ -1287,7 +1256,7 @@ fn run_queue_preparation(
     let prepared = prepare_ai_stems(
         store,
         daemon,
-        &audio_path,
+        resolve_audio.as_ref(),
         track,
         false,
         None,
@@ -1312,16 +1281,14 @@ mod tests {
     use crate::core::karaoke_models::PitchBar;
     use std::sync::atomic::AtomicUsize;
 
-    static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 
     fn temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "lx_karaoke_prep_{label}_{}_{}",
             std::process::id(),
-            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+            uuid::Uuid::new_v4()
         ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir(&dir).unwrap();
         dir
     }
 
@@ -1587,7 +1554,7 @@ for raw in sys.stdin:
     }
 
     #[test]
-    fn prepare_ai_stems_cache_hit_smooths_legacy_pitch_and_reports_missing_backend() {
+    fn cache_requires_model_and_v5_skips_resolution_and_preserves_old_on_failure() {
         let dir = temp_dir("ai_cache");
         let store = KaraokeLocalStore::new(&dir);
         let daemon = PymssWarmDaemon::new();
@@ -1611,52 +1578,35 @@ for raw in sys.stdin:
         fs::write(cache.join("pitch.json"), serde_json::to_string(&legacy).unwrap()).unwrap();
         fs::write(cache.join("source.txt"), "local_ai").unwrap();
 
-        let mut progress = Vec::new();
-        let prepared = prepare_ai_stems(
-            &store,
-            &daemon,
-            Path::new("unused.wav"),
-            &track,
-            false,
-            None,
-            None,
-            None,
-            |fraction, message| progress.push((fraction, message.to_string())),
-        )
-        .unwrap();
+        fs::write(cache.join("model.txt"), CPU_MODEL).unwrap();
+        assert!(!store.is_valid_ai_stem_cache(&stem_key));
+        let v5 = PitchTrack { version: 5, ..legacy };
+        write_pitch_track(&cache.join("pitch.json"), &v5).unwrap();
+        let prepared = prepare_ai_stems(&store, &daemon, &|_| panic!("cache hit resolved audio"), &track, false, None, None, None, |_, _| {}).unwrap();
         assert_eq!(prepared.origin, "cache");
-        assert_eq!(prepared.stem_key, stem_key);
-        assert_eq!(prepared.acc_pcm, cache.join("acc.pcm"));
-        assert_eq!(prepared.voc_pcm, cache.join("voc.pcm"));
-        assert_eq!(prepared.pitch_track.version, 2);
-        assert_eq!(prepared.pitch_track.bars.len(), 1);
-        assert_eq!(prepared.pitch_track.bars[0].midi, 60.0);
-        assert!(prepared.temp_dir.is_none());
-        assert_eq!(progress.last().unwrap().0, 1.0);
-        let rewritten: PitchTrack =
-            serde_json::from_str(&fs::read_to_string(cache.join("pitch.json")).unwrap()).unwrap();
-        assert_eq!(rewritten.version, 2, "legacy v1 pitch should be rewritten smoothed");
-
-        // No local cache, no server configured, pymss not installed -> clear Chinese error.
-        fs::remove_dir_all(&cache).unwrap();
-        let error = prepare_ai_stems(
-            &store,
-            &daemon,
-            Path::new("unused.wav"),
-            &track,
-            false,
-            None,
-            None,
-            None,
-            |_, _| {},
-        )
-        .unwrap_err();
-        let message = format!("{error:#}");
-        assert!(
-            message.contains("请先安装本机 pymss GPU 选装包或在设置中配置 K 歌服务端"),
-            "message={message}"
-        );
+        assert_eq!(prepared.pitch_track, v5);
+        let err = prepare_ai_stems(&store, &daemon, &|_| bail!("forced failure"), &track, true, None, None, None, |_, _| {}).unwrap_err();
+        assert_eq!(err.to_string(), "forced failure");
+        assert!(store.is_valid_ai_stem_cache(&stem_key));
+        fs::write(cache.join("model.txt"), "wrong").unwrap();
+        assert!(!store.is_valid_ai_stem_cache(&stem_key));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_config_never_authorizes_cloud_and_cloud_requires_consent() {
+        let dir = temp_dir("route");
+        let store = KaraokeLocalStore::new(&dir);
+        let mut cfg = KaraokeServerConfig { server_url: "http://127.0.0.1:1".into(), api_token: "test".into(), ..Default::default() };
+        assert!(!cfg.cloud_allowed());
+        cfg.use_local_ai_compute = false;
+        assert!(!cfg.cloud_allowed());
+        store.save_config(&cfg);
+        let err = prepare_ai_stems(&store, &PymssWarmDaemon::new(), &|_| panic!("unauthorized"), &Track::default(), false, Some(false), None, None, |_, _| {}).unwrap_err();
+        assert!(err.to_string().contains("明确启用"));
+        cfg.cloud_ai_explicit = true;
+        assert!(cfg.cloud_allowed());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1674,9 +1624,10 @@ for raw in sys.stdin:
         let stem_c = karaoke_stem_key(&item_c.song_key, item_c.duration_ms);
 
         let cache = store.stem_cache_dir(&stem_a);
-        fs::write(cache.join("acc.pcm"), b"acc").unwrap();
-        fs::write(cache.join("voc.pcm"), b"voc").unwrap();
-        fs::write(cache.join("pitch.json"), br#"{"version":2,"sample_rate":44100,"hop_ms":20,"bars":[]}"#)
+        fs::write(cache.join("model.txt"), CPU_MODEL).unwrap();
+        fs::write(cache.join("acc.pcm"), [0; 8]).unwrap();
+        fs::write(cache.join("voc.pcm"), [0; 8]).unwrap();
+        fs::write(cache.join("pitch.json"), br#"{"version":5,"sample_rate":44100,"hop_ms":20,"bars":[]}"#)
             .unwrap();
         fs::write(cache.join("source.txt"), "local_ai").unwrap();
         for item in [&item_a, &item_b, &item_c] {
@@ -1696,8 +1647,11 @@ for raw in sys.stdin:
         let snapshot = manager.statuses_snapshot();
         assert_eq!(snapshot[&stem_a].status, KaraokeQueueItemStatus::ReadyLocal);
         assert_eq!(snapshot[&stem_a].progress, 1.0);
-        assert_eq!(snapshot[&stem_b].status, KaraokeQueueItemStatus::ReadyCloud);
-        assert_eq!(snapshot[&stem_b].progress, 1.0);
+        assert!(!snapshot.contains_key(&stem_b), "local mode must not assume cloud readiness");
+        store.save_config(&KaraokeServerConfig { server_url: "http://127.0.0.1:1".into(), api_token: "test".into(), cloud_ai_explicit: true, use_local_ai_compute: false, ..Default::default() });
+        manager.refresh_statuses(&[item_b.clone()]);
+        assert_eq!(manager.statuses_snapshot()[&stem_b].status, KaraokeQueueItemStatus::ReadyCloud);
+        assert_eq!(manager.statuses_snapshot()[&stem_b].progress, 1.0);
         assert_eq!(snapshot[&stem_c].status, KaraokeQueueItemStatus::Queued);
         assert_eq!(snapshot[&stem_c].detail, "排队等待解析");
 
@@ -1766,7 +1720,7 @@ for raw in sys.stdin:
         let snapshot = manager.statuses_snapshot();
         let first_key = karaoke_stem_key(&items[0].song_key, items[0].duration_ms);
         assert!(
-            snapshot[&first_key].detail.contains("请先安装本机 pymss GPU 选装包"),
+            snapshot[&first_key].detail.contains("输入音频不存在"),
             "detail={}",
             snapshot[&first_key].detail
         );

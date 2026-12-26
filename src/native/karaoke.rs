@@ -360,13 +360,14 @@ mod tests {
     use std::f32::consts::TAU;
     use std::fs;
     use std::path::PathBuf;
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant};
+    use crate::core::karaoke_models::retry_sharing;
 
     fn temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "lx_karaoke_native_{label}_{}_{}",
             std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            uuid::Uuid::new_v4()
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -380,7 +381,7 @@ mod tests {
                 bytes.extend_from_slice(&value.to_le_bytes());
             }
         }
-        fs::write(path, &bytes).unwrap();
+        retry_sharing(|| fs::write(path, &bytes)).unwrap();
     }
 
     fn write_test_wav(path: &Path, sample_rate: u32, channels: u16, frames: usize, sample: i16) {
@@ -402,7 +403,7 @@ mod tests {
         for _ in 0..frames * channels as usize {
             bytes.extend_from_slice(&sample.to_le_bytes());
         }
-        fs::write(path, &bytes).unwrap();
+        retry_sharing(|| fs::write(path, &bytes)).unwrap();
     }
 
     #[test]
@@ -415,7 +416,7 @@ mod tests {
         api.decode_to_pcm(&wav, &pcm, 44_100, 2)
             .expect("decode to pcm should succeed");
 
-        let bytes = fs::read(&pcm).unwrap();
+        let bytes = retry_sharing(|| fs::read(&pcm)).unwrap();
         let frames = bytes.len() / 8;
         assert!((44_090..=44_110).contains(&frames), "frames={frames}");
         for i in (frames / 2)..(frames / 2 + 64) {

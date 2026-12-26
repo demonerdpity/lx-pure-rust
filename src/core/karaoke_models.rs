@@ -217,13 +217,27 @@ impl Default for KaraokeServerConfig {
     }
 }
 
+pub(crate) fn retry_sharing<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    for delay in [10, 25, 50, 100, 200] {
+        match op() {
+            Err(e) if e.raw_os_error() == Some(32) => std::thread::sleep(std::time::Duration::from_millis(delay)),
+            result => return result,
+        }
+    }
+    op()
+}
+
 impl KaraokeServerConfig {
     pub fn is_configured(&self) -> bool {
         !self.server_url.trim().is_empty() && !self.api_token.trim().is_empty()
     }
 
+    pub fn cloud_allowed(&self) -> bool {
+        self.cloud_ai_explicit && !self.use_local_ai_compute && self.is_configured()
+    }
+
     pub fn is_karaoke_ready(&self) -> bool {
-        self.is_configured() || self.use_local_ai_compute
+        self.cloud_allowed() || self.use_local_ai_compute
     }
 
     pub fn resolved_pymss_model(&self) -> KaraokePymssModel {
@@ -641,9 +655,8 @@ impl KaraokeLocalStore {
 
     pub fn save_config(&self, config: &KaraokeServerConfig) {
         write_json(&self.root_dir.join("karaoke-config.json"), config);
-        if config.is_karaoke_ready() {
-            self.purge_non_ai_stem_caches();
-        }
+        if config.is_karaoke_ready() { self.purge_non_ai_stem_caches(); }
+
     }
 
     // ---- records ----
@@ -892,18 +905,7 @@ impl KaraokeLocalStore {
     }
 
     pub fn is_valid_ai_stem_cache(&self, stem_key: &str) -> bool {
-        let dir = self.stem_cache_path(stem_key);
-        let source = fs::read_to_string(dir.join("source.txt"))
-            .map(|text| text.trim().to_string())
-            .unwrap_or_default();
-        if !matches!(source.as_str(), "cloud_ai" | "local_ai") {
-            return false;
-        }
-        ["acc.pcm", "voc.pcm", "pitch.json"].iter().all(|name| {
-            fs::metadata(dir.join(name))
-                .map(|meta| meta.is_file() && meta.len() > 0)
-                .unwrap_or(false)
-        })
+        super::karaoke_prep::cached_stems(self, stem_key, &self.load_config()).is_ok()
     }
 
     pub fn delete_stem_cache(&self, stem_key: &str) {
@@ -917,7 +919,7 @@ impl KaraokeLocalStore {
         let mut deleted = 0;
         for entry in entries.flatten() {
             let dir = entry.path();
-            if !dir.is_dir() {
+            if !dir.is_dir() || super::karaoke_prep::cache_busy(&dir) {
                 continue;
             }
             let source = fs::read_to_string(dir.join("source.txt"))
@@ -961,7 +963,7 @@ impl KaraokeLocalStore {
             if total <= max_bytes {
                 break;
             }
-            if keep.iter().any(|kept| kept == &key) {
+            if keep.iter().any(|kept| kept == &key) || super::karaoke_prep::cache_busy(&dir) {
                 continue;
             }
             delete_recursively(&dir);
@@ -1158,7 +1160,7 @@ pub fn extract_local_pitch_track(
     let mut raw_midi: Vec<Option<f32>> = Vec::new();
     let mut raw_rms: Vec<f32> = Vec::new();
 
-    let file = File::open(voc_pcm)
+    let file = retry_sharing(|| File::open(voc_pcm))
         .with_context(|| format!("Failed to open vocal PCM: {}", voc_pcm.display()))?;
     let mut reader = BufReader::new(file);
     loop {
@@ -1225,7 +1227,7 @@ pub fn extract_local_pitch_track(
 
 /// Streaming downmix of stereo f32 PCM to mono 16 kHz with a 31-tap Hann-windowed FIR.
 fn downmix_and_resample_to_16k(pcm_path: &Path, sample_rate: u32) -> Result<Vec<f32>> {
-    let file = File::open(pcm_path)
+    let file = retry_sharing(|| File::open(pcm_path))
         .with_context(|| format!("Failed to open PCM: {}", pcm_path.display()))?;
     let total_frames = (file.metadata()?.len() / STEREO_F32_BYTES_PER_FRAME as u64) as usize;
     if total_frames == 0 {
@@ -1734,13 +1736,13 @@ pub fn separate_mid_side_pcm(decoded_pcm: &Path, acc_out: &Path, voc_out: &Path)
         fs::create_dir_all(parent)?;
     }
     let chunk_bytes = PCM_CHUNK_FRAMES * STEREO_F32_BYTES_PER_FRAME;
-    let file = File::open(decoded_pcm)
+    let file = retry_sharing(|| File::open(decoded_pcm))
         .with_context(|| format!("Failed to open PCM: {}", decoded_pcm.display()))?;
     let mut input = BufReader::new(file);
-    let acc_file = File::create(acc_out)
+    let acc_file = retry_sharing(|| File::create(acc_out))
         .with_context(|| format!("Failed to create accompaniment PCM: {}", acc_out.display()))?;
     let voc_file =
-        File::create(voc_out).with_context(|| format!("Failed to create vocal PCM: {}", voc_out.display()))?;
+        retry_sharing(|| File::create(voc_out)).with_context(|| format!("Failed to create vocal PCM: {}", voc_out.display()))?;
     let mut acc_writer = BufWriter::new(acc_file);
     let mut voc_writer = BufWriter::new(voc_file);
     let low_pass_alpha = 1.0f32 - (-2.0 * PI * 150.0 / SAMPLE_RATE as f64).exp() as f32;
@@ -1884,7 +1886,7 @@ struct MonoF32Reader {
 
 impl MonoF32Reader {
     fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path)
+        let file = retry_sharing(|| File::open(path))
             .with_context(|| format!("Failed to open vocal PCM: {}", path.display()))?;
         let remaining_frames = file.metadata()?.len() / MONO_F32_BYTES_PER_FRAME as u64;
         Ok(Self { file: BufReader::new(file), remaining_frames })
@@ -1949,7 +1951,7 @@ pub fn mix_karaoke_to_wav(
     if let Some(parent) = out_wav.parent() {
         fs::create_dir_all(parent)?;
     }
-    let acc_file = File::open(acc_pcm)
+    let acc_file = retry_sharing(|| File::open(acc_pcm))
         .with_context(|| format!("Failed to open accompaniment PCM: {}", acc_pcm.display()))?;
     let total_frames = acc_file.metadata()?.len() / STEREO_F32_BYTES_PER_FRAME as u64;
     let data_bytes = total_frames * 4;
@@ -1964,7 +1966,7 @@ pub fn mix_karaoke_to_wav(
     let vocal_gain = vocal_gain * headroom;
 
     let out_file =
-        File::create(out_wav).with_context(|| format!("Failed to create WAV: {}", out_wav.display()))?;
+        retry_sharing(|| File::create(out_wav)).with_context(|| format!("Failed to create WAV: {}", out_wav.display()))?;
     let mut wav_out = BufWriter::new(out_file);
     let mut header = Vec::with_capacity(WAV_HEADER_BYTES);
     header.extend_from_slice(b"RIFF");
@@ -2049,13 +2051,12 @@ pub fn mix_karaoke_to_wav(
 mod tests {
     use super::*;
     use std::f32::consts::TAU;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "lx_karaoke_models_{label}_{}_{}",
             std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            uuid::Uuid::new_v4()
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -2068,7 +2069,7 @@ mod tests {
             bytes.extend_from_slice(&left[i].to_le_bytes());
             bytes.extend_from_slice(&right[i].to_le_bytes());
         }
-        fs::write(path, bytes).unwrap();
+        retry_sharing(|| fs::write(path, &bytes)).unwrap();
     }
 
     fn write_mono_f32(path: &Path, samples: &[f32]) {
@@ -2076,11 +2077,11 @@ mod tests {
         for sample in samples {
             bytes.extend_from_slice(&sample.to_le_bytes());
         }
-        fs::write(path, bytes).unwrap();
+        retry_sharing(|| fs::write(path, &bytes)).unwrap();
     }
 
     fn read_all_floats(path: &Path) -> Vec<f32> {
-        let bytes = fs::read(path).unwrap();
+        let bytes = retry_sharing(|| fs::read(path)).unwrap();
         bytes
             .chunks_exact(4)
             .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
@@ -2161,6 +2162,18 @@ mod tests {
             assert!(!profile.label().is_empty());
         }
         assert_eq!(MonitorPreset::from_i32(99), MonitorPreset::Dry);
+    }
+
+    #[test]
+    fn sharing_retry_only_retries_windows_lock_errors() {
+        let mut attempts = 0;
+        let result = retry_sharing(|| {
+            attempts += 1;
+            if attempts == 1 { Err(std::io::Error::from_raw_os_error(32)) } else { Ok(42) }
+        });
+        assert_eq!(result.unwrap(), 42);
+        let _: std::io::Result<()> = retry_sharing(|| { attempts += 1; Err(std::io::Error::from_raw_os_error(5)) });
+        assert_eq!(attempts, 3);
     }
 
     #[test]
@@ -2459,9 +2472,10 @@ mod tests {
         fs::write(cloud.join("source.txt"), b"cloud_ai").unwrap();
         let local_ai = store.stem_cache_dir("localai_1");
         fs::write(local_ai.join("source.txt"), b" local_ai\n").unwrap();
-        for name in ["acc.pcm", "voc.pcm", "pitch.json"] {
-            fs::write(local_ai.join(name), b"data").unwrap();
-        }
+        fs::write(local_ai.join("model.txt"), "Inst_Main").unwrap();
+        fs::write(local_ai.join("acc.pcm"), [0; 16]).unwrap();
+        fs::write(local_ai.join("voc.pcm"), [0; 16]).unwrap();
+        fs::write(local_ai.join("pitch.json"), br#"{"version":5,"sample_rate":44100,"hop_ms":20,"bars":[]}"#).unwrap();
         assert!(store.is_valid_ai_stem_cache("localai_1"));
         assert!(!store.is_valid_ai_stem_cache("cloud_1"), "missing required files");
         assert!(!store.is_valid_ai_stem_cache("local_1"), "non-AI source");
@@ -2805,7 +2819,7 @@ mod tests {
         // Valid 44.1 kHz 16-bit stereo WAV header with reverb.
         let wav = dir.join("mix.wav");
         mix_karaoke_to_wav(&acc, &rec, &wav, 0.85, 1.0, 50, ReverbPreset::Ktv).unwrap();
-        let bytes = fs::read(&wav).unwrap();
+        let bytes = retry_sharing(|| fs::read(&wav)).unwrap();
         assert_eq!(&bytes[0..4], b"RIFF");
         assert_eq!(&bytes[8..12], b"WAVE");
         assert_eq!(bytes.len(), 44 + frames * 4);
@@ -2822,7 +2836,7 @@ mod tests {
         // Positive offset_ms delays the recorded vocal (rec_idx = frame_idx - offset_frames).
         let delayed = dir.join("delayed.wav");
         mix_karaoke_to_wav(&acc, &rec, &delayed, 1.0, 1.0, 50, ReverbPreset::Original).unwrap();
-        let delayed_bytes = fs::read(&delayed).unwrap();
+        let delayed_bytes = retry_sharing(|| fs::read(&delayed)).unwrap();
         let sample_at = |offset: usize| -> i16 {
             let pos = 44 + offset * 4;
             i16::from_le_bytes([delayed_bytes[pos], delayed_bytes[pos + 1]])
@@ -2835,7 +2849,7 @@ mod tests {
         // Negative offset_ms advances the recorded vocal.
         let advanced = dir.join("advanced.wav");
         mix_karaoke_to_wav(&acc, &rec, &advanced, 1.0, 1.0, -50, ReverbPreset::Original).unwrap();
-        let advanced_bytes = fs::read(&advanced).unwrap();
+        let advanced_bytes = retry_sharing(|| fs::read(&advanced)).unwrap();
         let first = i16::from_le_bytes([advanced_bytes[44], advanced_bytes[45]]);
         assert!(first > 8000, "advanced first sample={first}");
         let tail_pos = 44 + (frames - offset_frames) * 4;
