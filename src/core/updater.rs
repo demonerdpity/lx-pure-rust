@@ -10,8 +10,8 @@ use url::Url;
 
 pub const REPO_OWNER: &str = "demonerdpity";
 pub const REPO_NAME: &str = "lx-pure-rust";
-// Enable only once a separate, owned Rust channel is provisioned.
-const CHANNEL_ENABLED: bool = false;
+// Dedicated Rust release channel: demonerdpity/lx-pure-rust.
+const CHANNEL_ENABLED: bool = true;
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USER_AGENT: &str = "LXPureRust";
@@ -754,11 +754,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_desktop_and_disabled_channel() {
+    fn rejects_desktop_channel_assets() {
         let name = "LXPureDesk-1.2.3-Setup.exe";
         assert!(!is_official_installer_url("v1.2.3", name, &format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/v1.2.3/{name}")));
         assert!(!is_official_installer_url("v1.2.3", "LXPureRust-1.2.3-Setup.exe", "https://github.com/demonerdpity/lx-pure-desktop/releases/download/v1.2.3/LXPureRust-1.2.3-Setup.exe"));
-        assert!(matches!(check_latest_release("1.2.3"), UpdateCheckResult::Unavailable(msg) if msg.contains("未配置")));
+        assert!(CHANNEL_ENABLED);
+        assert!(matches!(check_latest_release("bad"), UpdateCheckResult::Unavailable(_)));
     }
 
     #[test]

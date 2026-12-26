@@ -812,10 +812,12 @@ impl LxPureApp {
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     match launch_installer(&path) {
                                                         Ok(()) => {
-                                                            this.status_toast = Some(
-                                                                "已启动安装向导，请按提示完成更新"
-                                                                    .to_string(),
-                                                            );
+                                                            // Exit immediately so Setup can replace binaries without file locks.
+                                                            this.allow_quit = true;
+                                                            this.win_host = None;
+                                                            this.save_library();
+                                                            cx.quit();
+                                                            return;
                                                         }
                                                         Err(err) => {
                                                             this.status_toast = Some(format!(

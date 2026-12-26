@@ -213,7 +213,7 @@ pub struct LxPureApp {
     pub(crate) update_downloaded_path: Option<PathBuf>,
     pub(crate) storage_downloads_bytes: u64,
     pub(crate) storage_cache_bytes: u64,
-    allow_quit: bool,
+    pub(crate) allow_quit: bool,
     window_hidden: bool,
     last_smtc_key: String,
 
