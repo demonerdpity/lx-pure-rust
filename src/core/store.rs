@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::models::{PlayMode, PlaylistRecord, Track};
+use super::models::{AudioQuality, PlayMode, PlaylistRecord, Track};
 
 const MAX_RECENT: usize = 200;
 
@@ -24,6 +24,7 @@ pub struct LibraryData {
     pub recent: Vec<Track>,
     pub volume: f32,
     pub play_mode: PlayMode,
+    pub preferred_quality: AudioQuality,
     pub is_dark: bool,
 }
 
@@ -37,6 +38,7 @@ impl Default for LibraryData {
             recent: Vec::new(),
             volume: 0.80,
             play_mode: PlayMode::ListLoop,
+            preferred_quality: AudioQuality::Q320k,
             is_dark: true,
         }
     }
@@ -190,6 +192,7 @@ mod tests {
             local_path: Some(format!("D:/music/{id}.wav")),
             cover_path: None,
             format_badge: Some("WAV".to_string()),
+            ..Track::default()
         }
     }
 

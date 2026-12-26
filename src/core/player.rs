@@ -28,6 +28,7 @@ pub struct PlaybackController {
     duration_ms: u64,
     last_position_ms: u64,
     last_error: Option<String>,
+    pending_online_index: Option<usize>,
 }
 
 impl PlaybackController {
@@ -44,6 +45,7 @@ impl PlaybackController {
             duration_ms: 0,
             last_position_ms: 0,
             last_error: None,
+            pending_online_index: None,
         }
     }
 
@@ -123,6 +125,7 @@ impl PlaybackController {
     }
 
     /// Advances according to the play mode and starts the target track.
+    #[allow(dead_code)]
     pub fn next(&mut self) -> Option<Track> {
         let target = self.current_index.and_then(|index| self.next_index_for(index));
         let Some(target) = target else {
@@ -132,6 +135,7 @@ impl PlaybackController {
     }
 
     /// Restarts the current track when past 3 seconds, otherwise moves to the previous track.
+    #[allow(dead_code)]
     pub fn prev(&mut self) -> Option<Track> {
         let Some(index) = self.current_index else {
             return None;
@@ -197,6 +201,61 @@ impl PlaybackController {
 
     pub fn queue(&self) -> &[Track] {
         &self.queue
+    }
+
+    /// Replaces the queue while an online track is being resolved asynchronously.
+    pub fn set_queue_pending(&mut self, queue: Vec<Track>, index: usize) {
+        if let Some(player) = self.player.as_mut() {
+            player.pause();
+            player.unload();
+        }
+        self.queue = queue;
+        self.current_index = if self.queue.is_empty() {
+            None
+        } else {
+            Some(index.min(self.queue.len() - 1))
+        };
+        self.queued_next = None;
+        self.pending_online_index = None;
+        self.is_playing = false;
+        self.duration_ms = self
+            .current_index
+            .and_then(|i| self.queue.get(i))
+            .map_or(0, |t| t.duration_ms);
+        self.last_position_ms = 0;
+        self.last_error = None;
+    }
+
+    /// Updates a queue entry (e.g. after resolving an online stream URL) and starts playing it.
+    pub fn play_resolved_at(&mut self, index: usize, track: Track) -> Option<Track> {
+        if let Some(slot) = self.queue.get_mut(index) {
+            *slot = track;
+        } else {
+            return None;
+        }
+        self.pending_online_index = None;
+        self.open_and_play(index)
+    }
+
+    /// Consumes a deferred online-track advance triggered when the previous track ended.
+    pub fn take_pending_online(&mut self) -> Option<(usize, Track)> {
+        let index = self.pending_online_index.take()?;
+        let track = self.queue.get(index)?.clone();
+        Some((index, track))
+    }
+
+    pub fn peek_next(&self) -> Option<(usize, Track)> {
+        let index = self.current_index.and_then(|i| self.next_index_for(i))?;
+        Some((index, self.queue.get(index)?.clone()))
+    }
+
+    pub fn peek_prev(&self) -> Option<(usize, Track)> {
+        let index = self.current_index?;
+        if self.position_ms() > 3_000 {
+            return Some((index, self.queue.get(index)?.clone()));
+        }
+        let target = self.step_index(index, false)?;
+        Some((target, self.queue.get(target)?.clone()))
     }
 
     pub fn snapshot(&self) -> PlaybackSnapshot {
@@ -383,6 +442,17 @@ impl PlaybackController {
             self.is_playing = false;
             return None;
         };
+        if self
+            .queue
+            .get(target)
+            .is_some_and(|t| t.local_path.as_deref().is_none_or(|p| !Path::new(p).is_file()))
+        {
+            self.current_index = Some(target);
+            self.queued_next = None;
+            self.is_playing = false;
+            self.pending_online_index = Some(target);
+            return None;
+        }
         self.open_and_play(target)
     }
 }
@@ -419,6 +489,7 @@ mod tests {
             local_path: Some(wav.to_string_lossy().into_owned()),
             cover_path: None,
             format_badge: Some("WAV".to_string()),
+            ..Track::default()
         }
     }
 

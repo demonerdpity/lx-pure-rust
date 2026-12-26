@@ -10,17 +10,25 @@ use gpui_component::{
     v_flex,
 };
 use gpui_kit_assets::IconName;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
+use crate::core::catalog::{ensure_cached_cover, fetch_lyrics};
+use crate::core::downloads::{DownloadRecord, DownloadStore, DownloadTaskState, stage_stream_file};
 use crate::core::local_music::{extract_ambient_colors, scan_folders};
 use crate::core::lyrics::load_sidecar_lrc;
-use crate::core::models::{AmbientColors, ParsedLyrics, PlayMode, Track};
+use crate::core::models::{
+    AmbientColors, AudioQuality, DiscoveryPlaylist, MusicSource, ParsedLyrics, PlayMode,
+    PlaylistDetailResult, Track,
+};
 use crate::core::player::{PlaybackController, PlaybackSnapshot};
+use crate::core::sources::{SourceStore, StoredSource, resolve_playable_url};
 use crate::core::store::{LibraryData, LibraryStore};
 use crate::native::audio::{AudioCapabilities, NativeAudioApi};
 use crate::native::karaoke::NativeKaraokeApi;
 use crate::native::media::NativeMediaApi;
+use crate::ui::online_pages::SearchScope;
 use crate::ui::player_full::{play_mode_icon, render_cover_art, render_full_player};
 use crate::ui::theme::LxPalette;
 
@@ -64,15 +72,15 @@ impl Destination {
     pub fn subtitle(&self) -> &'static str {
         match self {
             Self::Library => "统一管理你的本地曲库、收藏歌单与近期聆听",
-            Self::Discover => "热门榜单、精选歌单与跨平台音乐发现（Batch 3 接入）",
-            Self::Search => "支持全平台歌曲、歌手、专辑与歌词聚合检索（Batch 3 接入）",
+            Self::Discover => "官方榜单、热门精选歌单与跨平台网络歌单导入",
+            Self::Search => "支持网易云 / QQ / 酷我 / 酷狗聚合搜索与多选批量下载",
             Self::Favorites => "你点亮红心的全部珍藏单曲",
             Self::LocalMusic => "零延迟本地无损 FLAC / WAV / MP3 / OGG / OPUS 播放",
-            Self::Downloads => "多选批量下载、音质自动向下兼容与离线标识（Batch 3 接入）",
+            Self::Downloads => "多选批量下载、音质自动向下兼容与离线标识",
             Self::Recent => "按播放时间倒序记录的历史足迹",
             Self::KaraokePlaylist => "加入即后台排队分离人声，支持本机 GPU 与云端缓存同步（Batch 5 接入）",
             Self::Playlist(_) => "自建精选歌单 · 点击任意曲目立即无隙播放",
-            Self::Sources => "内置 QuickJS 沙箱运行自定义音源脚本（Batch 3 接入）",
+            Self::Sources => "内置 QuickJS 沙箱运行自定义 LX 音源脚本（支持链接/本地 .js 导入）",
             Self::Settings => "音频输出、K 歌服务、热键录制与数据同步配置（Batch 4–5 接入）",
         }
     }
@@ -124,24 +132,50 @@ impl NativeDiagnostics {
 }
 
 pub struct LxPureApp {
-    store: LibraryStore,
-    library: LibraryData,
+    pub(crate) store: LibraryStore,
+    pub(crate) library: LibraryData,
+    pub(crate) source_store: SourceStore,
+    pub(crate) sources: Vec<StoredSource>,
+    pub(crate) download_store: DownloadStore,
+    pub(crate) downloads: Vec<DownloadRecord>,
+    pub(crate) download_tasks: Vec<DownloadTaskState>,
+    pub(crate) download_quality: AudioQuality,
+
     playback: PlaybackController,
-    snapshot: PlaybackSnapshot,
+    pub(crate) snapshot: PlaybackSnapshot,
     current_lyrics: ParsedLyrics,
     ambient: AmbientColors,
+    resolve_generation: u64,
+    lyric_generation: u64,
 
-    destination: Destination,
+    pub(crate) destination: Destination,
     full_player_open: bool,
     queue_drawer_open: bool,
     creating_playlist: bool,
-    adding_track_to_playlist: Option<Track>,
+    pub(crate) adding_track_to_playlist: Option<Track>,
     scanning_local: bool,
-    status_toast: Option<String>,
+    pub(crate) status_toast: Option<String>,
     saved_volume_before_mute: f32,
+
+    // Batch 3 UI state
+    pub(crate) search_scope: SearchScope,
+    pub(crate) search_results: Vec<Track>,
+    pub(crate) searching: bool,
+    pub(crate) multi_select_mode: bool,
+    pub(crate) selected_track_ids: HashSet<String>,
+    pub(crate) discover_source: MusicSource,
+    pub(crate) discover_playlists: Vec<DiscoveryPlaylist>,
+    pub(crate) discover_detail: Option<PlaylistDetailResult>,
+    pub(crate) discover_loading: bool,
+    pub(crate) source_importing: bool,
+    pub(crate) source_busy_id: Option<String>,
+    pub(crate) cover_cache_map: HashMap<String, String>,
 
     filter_input: Entity<InputState>,
     new_playlist_input: Entity<InputState>,
+    pub(crate) source_url_input: Entity<InputState>,
+    pub(crate) search_input: Entity<InputState>,
+    pub(crate) share_url_input: Entity<InputState>,
     seek_slider: Entity<SliderState>,
     volume_slider: Entity<SliderState>,
     is_scrubbing: bool,
@@ -154,6 +188,15 @@ impl LxPureApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = LibraryStore::default_store();
         let library = store.load();
+        let source_store = SourceStore::default_store();
+        let sources = source_store.load();
+        let download_store = DownloadStore::default_store();
+        let mut downloads = download_store.load();
+        if download_store.prune_missing(&mut downloads) > 0 {
+            let _ = download_store.save(&downloads);
+        }
+        let download_quality = library.preferred_quality;
+
         Theme::change(
             if library.is_dark {
                 ThemeMode::Dark
@@ -169,6 +212,14 @@ impl LxPureApp {
 
         let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("筛选曲名、歌手或专辑…"));
         let new_playlist_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入歌单名称，回车创建"));
+        let source_url_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("粘贴 LX 自定义音源 .js 链接（支持 GitHub）…")
+        });
+        let search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索歌曲、歌手或专辑，回车立即检索…"));
+        let share_url_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("粘贴网易云 / QQ / 酷我歌单链接或 ID…")
+        });
 
         let seek_slider = cx.new(|_| SliderState::new().min(0.0).max(1.0).step(0.001).default_value(0.0));
         let volume_slider = cx.new(|_| {
@@ -191,6 +242,29 @@ impl LxPureApp {
             |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.confirm_create_playlist(window, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &source_url_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.import_source_from_url(window, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(&search_input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.run_online_search(cx);
+            }
+        }));
+        subscriptions.push(cx.subscribe_in(
+            &share_url_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.import_network_playlist_from_input(window, cx);
                 }
             },
         ));
@@ -252,10 +326,18 @@ impl LxPureApp {
         Self {
             store,
             library,
+            source_store,
+            sources,
+            download_store,
+            downloads,
+            download_tasks: Vec::new(),
+            download_quality,
             playback,
             snapshot,
             current_lyrics: ParsedLyrics::default(),
             ambient: AmbientColors::default(),
+            resolve_generation: 0,
+            lyric_generation: 0,
             destination: Destination::Library,
             full_player_open: false,
             queue_drawer_open: false,
@@ -264,8 +346,23 @@ impl LxPureApp {
             scanning_local: false,
             status_toast: None,
             saved_volume_before_mute: 0.80,
+            search_scope: SearchScope::All,
+            search_results: Vec::new(),
+            searching: false,
+            multi_select_mode: false,
+            selected_track_ids: HashSet::new(),
+            discover_source: MusicSource::Wy,
+            discover_playlists: Vec::new(),
+            discover_detail: None,
+            discover_loading: false,
+            source_importing: false,
+            source_busy_id: None,
+            cover_cache_map: HashMap::new(),
             filter_input,
             new_playlist_input,
+            source_url_input,
+            search_input,
+            share_url_input,
             seek_slider,
             volume_slider,
             is_scrubbing: false,
@@ -324,7 +421,7 @@ impl LxPureApp {
         }
     }
 
-    fn save_library(&self) {
+    pub(crate) fn save_library(&self) {
         if let Err(err) = self.store.save(&self.library) {
             tracing::warn!("Failed to persist library.json: {err:#}");
         }
@@ -333,18 +430,82 @@ impl LxPureApp {
     fn on_track_started(&mut self, track: &Track, window: &mut Window, cx: &mut Context<Self>) {
         self.library.record_recent(track);
         self.save_library();
-        self.current_lyrics = track
+        let sidecar = track
             .local_path
             .as_deref()
-            .and_then(|p| load_sidecar_lrc(Path::new(p)))
-            .unwrap_or_default();
-        self.ambient = extract_ambient_colors(track.cover_path.as_deref().map(Path::new));
+            .and_then(|p| load_sidecar_lrc(Path::new(p)));
+        let need_online_lyrics = sidecar.is_none();
+        self.current_lyrics = sidecar.unwrap_or_default();
+
+        let cover_local = self.resolved_cover_for(track);
+        self.ambient = extract_ambient_colors(cover_local.as_deref().map(Path::new));
         self.seek_slider.update(cx, |s, cx| s.set_value(0.0, window, cx));
         self.status_toast = None;
+
+        // Fetch online lyrics & cover art in background when missing locally.
+        if need_online_lyrics || (cover_local.is_none() && track.cover_url.is_some()) {
+            self.lyric_generation += 1;
+            let seq = self.lyric_generation;
+            let track_clone = track.clone();
+            let covers_dir = self.store.covers_dir();
+            cx.spawn(async move |weak, cx| {
+                let (lyrics_opt, cover_opt) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let lyrics_opt = if need_online_lyrics {
+                            fetch_lyrics(&track_clone)
+                        } else {
+                            None
+                        };
+                        let cover_opt = if cover_local.is_none() {
+                            track_clone
+                                .cover_url
+                                .as_deref()
+                                .and_then(|u| ensure_cached_cover(u, &covers_dir))
+                        } else {
+                            None
+                        };
+                        (lyrics_opt, cover_opt)
+                    })
+                    .await;
+                let _ = weak.update(cx, |this, cx| {
+                    if this.lyric_generation != seq {
+                        return;
+                    }
+                    let mut changed = false;
+                    if let Some(lyrics) = lyrics_opt {
+                        if !lyrics.is_empty() {
+                            this.current_lyrics = lyrics;
+                            changed = true;
+                        }
+                    }
+                    if let Some(cover_path) = cover_opt {
+                        if let Some(url) = this
+                            .snapshot
+                            .current_track
+                            .as_ref()
+                            .and_then(|t| t.cover_url.clone())
+                        {
+                            this.cover_cache_map.insert(url, cover_path.clone());
+                        }
+                        if let Some(cur) = this.snapshot.current_track.as_mut() {
+                            cur.cover_path = Some(cover_path.clone());
+                        }
+                        this.ambient = extract_ambient_colors(Some(Path::new(&cover_path)));
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     fn on_playback_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (snap, advanced) = self.playback.poll();
+        let pending_online = self.playback.take_pending_online();
         let changed = snap.position_ms != self.snapshot.position_ms
             || snap.is_playing != self.snapshot.is_playing
             || snap.duration_ms != self.snapshot.duration_ms
@@ -353,6 +514,8 @@ impl LxPureApp {
         self.snapshot = snap;
         if let Some(track) = advanced {
             self.on_track_started(&track, window, cx);
+        } else if let Some((idx, track)) = pending_online {
+            self.resolve_and_play_online_at(idx, track, window, cx);
         }
         if !self.is_scrubbing && self.snapshot.duration_ms > 0 && changed {
             let frac = (self.snapshot.position_ms as f32 / self.snapshot.duration_ms as f32).clamp(0.0, 1.0);
@@ -363,17 +526,158 @@ impl LxPureApp {
         }
     }
 
-    fn play_tracks(&mut self, tracks: Vec<Track>, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(started) = self.playback.play_queue(tracks, index) {
-            self.snapshot = self.playback.snapshot();
-            self.on_track_started(&started, window, cx);
-        } else {
-            self.snapshot = self.playback.snapshot();
-            if let Some(err) = self.snapshot.error.clone() {
-                self.status_toast = Some(format!("播放失败：{err}"));
+    fn hydrate_track_local(&self, mut track: Track) -> Track {
+        if track
+            .local_path
+            .as_deref()
+            .is_none_or(|p| !Path::new(p).is_file())
+        {
+            if let Some(path) = self.downloaded_path(&track.id) {
+                track.local_path = Some(path);
+                if let Some(q) = self.downloaded_quality(&track.id) {
+                    track.format_badge = Some(q.downloaded_label().to_string());
+                }
             }
         }
+        if track.cover_path.is_none() {
+            if let Some(c) = self.resolved_cover_for(&track) {
+                track.cover_path = Some(c);
+            }
+        }
+        track
+    }
+
+    fn resolve_and_play_online_at(
+        &mut self,
+        index: usize,
+        track: Track,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.sources.iter().any(|s| s.enabled) {
+            self.status_toast =
+                Some("请先在「音源」页导入并启用至少一个自定义音源，再播放在线歌曲".to_string());
+            cx.notify();
+            return;
+        }
+        self.resolve_generation += 1;
+        let seq = self.resolve_generation;
+        let preferred = self.library.preferred_quality;
+        let sources = self.sources.clone();
+        let cache_dir = self.download_store.stream_cache_dir();
+        let covers_dir = self.store.covers_dir();
+        self.status_toast = Some(format!("正在解析并缓冲「{}」…", track.title));
         cx.notify();
+
+        let win_handle = window.window_handle();
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let resolved = resolve_playable_url(&sources, &track, preferred)?;
+                    let local_file = stage_stream_file(&track.id, &resolved.url, &cache_dir)?;
+                    let cover_path = track
+                        .cover_path
+                        .clone()
+                        .or_else(|| {
+                            track
+                                .cover_url
+                                .as_deref()
+                                .and_then(|u| ensure_cached_cover(u, &covers_dir))
+                        });
+                    let mut ready = track;
+                    if ready.id != resolved.resolved_track.id
+                        && !ready
+                            .alternates
+                            .iter()
+                            .any(|a| a.id == resolved.resolved_track.id)
+                    {
+                        ready.alternates.insert(0, resolved.resolved_track);
+                    }
+                    ready.local_path = Some(local_file.to_string_lossy().into_owned());
+                    ready.cover_path = cover_path;
+                    ready.format_badge = Some(resolved.quality.downloaded_label().to_string());
+                    anyhow::Ok((ready, resolved.source_name, resolved.quality))
+                })
+                .await;
+
+            let _ = cx.update_window(win_handle, |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.resolve_generation != seq {
+                        return;
+                    }
+                    match res {
+                        Ok((ready_track, src_name, q)) => {
+                            if let (Some(url), Some(cp)) =
+                                (ready_track.cover_url.clone(), ready_track.cover_path.clone())
+                            {
+                                this.cover_cache_map.insert(url, cp);
+                            }
+                            if let Some(started) = this.playback.play_resolved_at(index, ready_track)
+                            {
+                                this.snapshot = this.playback.snapshot();
+                                this.on_track_started(&started, window, cx);
+                                this.status_toast = Some(format!(
+                                    "正在播放 · {} ({})",
+                                    src_name,
+                                    q.downloaded_label()
+                                ));
+                            } else {
+                                this.snapshot = this.playback.snapshot();
+                                if let Some(err) = this.snapshot.error.clone() {
+                                    this.status_toast = Some(format!("播放失败：{err}"));
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            this.status_toast = Some(format!("在线解析失败：{err:#}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn play_tracks(
+        &mut self,
+        tracks: Vec<Track>,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if tracks.is_empty() {
+            return;
+        }
+        let hydrated: Vec<Track> = tracks
+            .into_iter()
+            .map(|t| self.hydrate_track_local(t))
+            .collect();
+        let target_idx = index.min(hydrated.len() - 1);
+        let has_local = hydrated[target_idx]
+            .local_path
+            .as_deref()
+            .is_some_and(|p| Path::new(p).is_file());
+
+        if has_local {
+            self.resolve_generation += 1;
+            if let Some(started) = self.playback.play_queue(hydrated, target_idx) {
+                self.snapshot = self.playback.snapshot();
+                self.on_track_started(&started, window, cx);
+            } else {
+                self.snapshot = self.playback.snapshot();
+                if let Some(err) = self.snapshot.error.clone() {
+                    self.status_toast = Some(format!("播放失败：{err}"));
+                }
+            }
+            cx.notify();
+        } else {
+            let target_track = hydrated[target_idx].clone();
+            self.playback.set_queue_pending(hydrated, target_idx);
+            self.snapshot = self.playback.snapshot();
+            self.resolve_and_play_online_at(target_idx, target_track, window, cx);
+        }
     }
 
     pub fn toggle_play_pause(&mut self, cx: &mut Context<Self>) {
@@ -383,17 +687,41 @@ impl LxPureApp {
     }
 
     pub fn play_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(track) = self.playback.next() {
-            self.snapshot = self.playback.snapshot();
-            self.on_track_started(&track, window, cx);
+        if let Some((idx, track)) = self.playback.peek_next() {
+            let hydrated = self.hydrate_track_local(track);
+            if hydrated
+                .local_path
+                .as_deref()
+                .is_some_and(|p| Path::new(p).is_file())
+            {
+                self.resolve_generation += 1;
+                if let Some(started) = self.playback.play_resolved_at(idx, hydrated) {
+                    self.snapshot = self.playback.snapshot();
+                    self.on_track_started(&started, window, cx);
+                }
+            } else {
+                self.resolve_and_play_online_at(idx, hydrated, window, cx);
+            }
         }
         cx.notify();
     }
 
     pub fn play_prev(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(track) = self.playback.prev() {
-            self.snapshot = self.playback.snapshot();
-            self.on_track_started(&track, window, cx);
+        if let Some((idx, track)) = self.playback.peek_prev() {
+            let hydrated = self.hydrate_track_local(track);
+            if hydrated
+                .local_path
+                .as_deref()
+                .is_some_and(|p| Path::new(p).is_file())
+            {
+                self.resolve_generation += 1;
+                if let Some(started) = self.playback.play_resolved_at(idx, hydrated) {
+                    self.snapshot = self.playback.snapshot();
+                    self.on_track_started(&started, window, cx);
+                }
+            } else {
+                self.resolve_and_play_online_at(idx, hydrated, window, cx);
+            }
         }
         cx.notify();
     }
@@ -437,7 +765,7 @@ impl LxPureApp {
         }
     }
 
-    fn toggle_track_favorite(&mut self, track: &Track, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_track_favorite(&mut self, track: &Track, cx: &mut Context<Self>) {
         self.library.toggle_favorite(track);
         self.save_library();
         cx.notify();
@@ -691,7 +1019,17 @@ impl LxPureApp {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.destination = dest.clone();
                 this.adding_track_to_playlist = None;
-                cx.notify();
+                this.multi_select_mode = false;
+                this.selected_track_ids.clear();
+                if matches!(this.destination, Destination::Discover)
+                    && this.discover_playlists.is_empty()
+                    && !this.discover_loading
+                {
+                    let src = this.discover_source;
+                    this.load_discover_overview(src, cx);
+                } else {
+                    cx.notify();
+                }
             }))
             .child(
                 Icon::new(icon)
@@ -748,6 +1086,10 @@ impl LxPureApp {
             .then(|| self.library.favorites.len().to_string());
         let recent_badge =
             (!self.library.recent.is_empty()).then(|| self.library.recent.len().to_string());
+        let dl_badge =
+            (!self.downloads.is_empty()).then(|| self.downloads.len().to_string());
+        let enabled_sources = self.sources.iter().filter(|s| s.enabled).count();
+        let sources_badge = (enabled_sources > 0).then(|| format!("{enabled_sources} 启用"));
 
         let mut playlist_rows = v_flex().gap(px(2.));
         for pl in &self.library.playlists {
@@ -782,7 +1124,7 @@ impl LxPureApp {
                     .child(Self::render_group_label(p, "我的音乐"))
                     .child(self.render_sidebar_item(p, Destination::Favorites, IconName::Heart, "我喜欢的".into(), fav_badge, cx))
                     .child(self.render_sidebar_item(p, Destination::LocalMusic, IconName::FolderOpen, "本地音乐".into(), local_badge, cx))
-                    .child(self.render_sidebar_item(p, Destination::Downloads, IconName::Download, "离线下载".into(), None, cx))
+                    .child(self.render_sidebar_item(p, Destination::Downloads, IconName::Download, "离线下载".into(), dl_badge, cx))
                     .child(self.render_sidebar_item(p, Destination::Recent, IconName::AudioLines, "最近播放".into(), recent_badge, cx))
                     .child(self.render_sidebar_item(p, Destination::KaraokePlaylist, IconName::MicVocal, "卡拉OK歌单".into(), Some("K歌".into()), cx))
                     .child(
@@ -884,7 +1226,7 @@ impl LxPureApp {
                     .pt(px(8.))
                     .border_t_1()
                     .border_color(p.hairline)
-                    .child(self.render_sidebar_item(p, Destination::Sources, IconName::Zap, "音源".into(), None, cx))
+                    .child(self.render_sidebar_item(p, Destination::Sources, IconName::Zap, "音源".into(), sources_badge, cx))
                     .child(self.render_sidebar_item(p, Destination::Settings, IconName::Settings, "设置".into(), None, cx))
                     .child(
                         h_flex()
@@ -1066,7 +1408,11 @@ impl LxPureApp {
                             .text_color(if is_current { p.accent } else { p.text_tertiary })
                             .child(format!("{:02}", idx + 1)),
                     )
-                    .child(render_cover_art(track.cover_path.as_deref(), 40., 8.))
+                    .child(render_cover_art(
+                        self.resolved_cover_for(track).as_deref(),
+                        40.,
+                        8.,
+                    ))
                     .child(
                         v_flex()
                             .flex_1()
@@ -1098,18 +1444,23 @@ impl LxPureApp {
                                 track.album.clone()
                             }),
                     )
-                    .when_some(track.format_badge.clone(), |el, badge| {
-                        el.child(
-                            div()
-                                .px(px(6.))
-                                .py(px(2.))
-                                .rounded(px(5.))
-                                .bg(p.surface_elevated)
-                                .text_size(px(10.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.text_secondary)
-                                .child(badge),
-                        )
+                    .when_some(self.render_downloaded_badge(p, &track.id), |el, badge| {
+                        el.child(badge)
+                    })
+                    .when(self.downloaded_quality(&track.id).is_none(), |el| {
+                        el.when_some(track.format_badge.clone(), |el, badge| {
+                            el.child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(5.))
+                                    .bg(p.surface_elevated)
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_secondary)
+                                    .child(badge),
+                            )
+                        })
                     })
                     .child(
                         div()
@@ -1685,6 +2036,18 @@ impl LxPureApp {
                         cx,
                     ));
             }
+            Destination::Sources => {
+                container = container.child(self.render_sources_page(p, cx));
+            }
+            Destination::Search => {
+                container = container.child(self.render_search_page(p, cx));
+            }
+            Destination::Discover => {
+                container = container.child(self.render_discover_page(p, cx));
+            }
+            Destination::Downloads => {
+                container = container.child(self.render_downloads_page(p, cx));
+            }
             _ => {
                 container = container.child(
                     v_flex()
@@ -1710,7 +2073,7 @@ impl LxPureApp {
                             div()
                                 .text_size(px(12.5))
                                 .text_color(p.text_secondary)
-                                .child("Batch 2 已打通本地曲库、无隙播放、歌单收藏与全屏歌词；在线/系统/K 歌将按 Batch 3–5 依次接入。"),
+                                .child("系统托盘/热键/同步与完整桌面 K 歌将在 Batch 4–5 依次接入。"),
                         ),
                 );
             }

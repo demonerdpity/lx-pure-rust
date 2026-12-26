@@ -59,6 +59,7 @@ pub fn scan_folders(folders: &[String], covers_dir: &Path) -> Vec<Track> {
                 local_path: Some(clean_path.to_string_lossy().into_owned()),
                 cover_path,
                 format_badge: Some(ext.to_ascii_uppercase()),
+                ..Track::default()
             });
         }
     }

@@ -1,0 +1,2537 @@
+use gpui::{
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px, rgb, rgba,
+};
+use gpui_component::{Icon, h_flex, input::Input, v_flex};
+use gpui_kit_assets::IconName;
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::core::catalog::{
+    ensure_cached_cover, get_hot_playlists, get_leaderboard_detail, get_playlist_detail,
+    import_shared_playlist, leaderboards, search_aggregated, search_platform,
+};
+use crate::core::downloads::{DownloadRecord, DownloadStatus, DownloadTaskState, download_track_with_fallback};
+use crate::core::models::{AudioQuality, LeaderboardItem, MusicSource, Track};
+use crate::core::sources::{
+    StoredSource, check_source_health, fetch_script_from_url, parse_script_metadata,
+    resolve_playable_url,
+};
+use crate::native::media::NativeMediaApi;
+use crate::ui::player_full::render_cover_art;
+use crate::ui::shell::{Destination, LxPureApp};
+use crate::ui::theme::LxPalette;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchScope {
+    All,
+    Wy,
+    Tx,
+    Kw,
+    Kg,
+}
+
+impl SearchScope {
+    pub fn all() -> &'static [SearchScope] {
+        &[
+            SearchScope::All,
+            SearchScope::Wy,
+            SearchScope::Tx,
+            SearchScope::Kw,
+            SearchScope::Kg,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SearchScope::All => "聚合",
+            SearchScope::Wy => "网易云",
+            SearchScope::Tx => "QQ 音乐",
+            SearchScope::Kw => "酷我",
+            SearchScope::Kg => "酷狗",
+        }
+    }
+}
+
+impl LxPureApp {
+    pub(crate) fn downloaded_quality(&self, track_id: &str) -> Option<AudioQuality> {
+        self.downloads
+            .iter()
+            .find(|r| r.track_id == track_id && Path::new(&r.file_path).is_file())
+            .map(|r| r.quality)
+    }
+
+    pub(crate) fn downloaded_path(&self, track_id: &str) -> Option<String> {
+        self.downloads
+            .iter()
+            .find(|r| r.track_id == track_id && Path::new(&r.file_path).is_file())
+            .map(|r| r.file_path.clone())
+    }
+
+    pub(crate) fn resolved_cover_for(&self, track: &Track) -> Option<String> {
+        if let Some(local) = track.cover_path.as_deref() {
+            if Path::new(local).is_file() {
+                return Some(local.to_string());
+            }
+        }
+        track
+            .cover_url
+            .as_deref()
+            .and_then(|u| self.cover_cache_map.get(u).cloned())
+    }
+
+    pub(crate) fn cache_cover_urls_async(&mut self, urls: Vec<String>, cx: &mut Context<Self>) {
+        let missing: Vec<String> = urls
+            .into_iter()
+            .filter(|u| !u.is_empty() && !self.cover_cache_map.contains_key(u))
+            .take(24)
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let covers_dir = self.store.covers_dir();
+        cx.spawn(async move |weak, cx| {
+            let cached: Vec<(String, String)> = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut out = Vec::new();
+                    for url in missing {
+                        if let Some(path) = ensure_cached_cover(&url, &covers_dir) {
+                            out.push((url, path));
+                        }
+                    }
+                    out
+                })
+                .await;
+            if !cached.is_empty() {
+                let _ = weak.update(cx, |this, cx| {
+                    for (url, path) in cached {
+                        this.cover_cache_map.insert(url, path);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    // -----------------------------------------------------------------------
+    // Custom Sources actions
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn save_sources(&self) {
+        if let Err(err) = self.source_store.save(&self.sources) {
+            tracing::warn!("Failed to persist sources.json: {err:#}");
+        }
+    }
+
+    pub(crate) fn save_downloads(&self) {
+        if let Err(err) = self.download_store.save(&self.downloads) {
+            tracing::warn!("Failed to persist downloads.json: {err:#}");
+        }
+    }
+
+    pub(crate) fn import_source_from_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw_url = self.source_url_input.read(cx).value().trim().to_string();
+        if raw_url.is_empty() {
+            self.status_toast = Some("请输入音源脚本的 HTTP/HTTPS 链接".to_string());
+            cx.notify();
+            return;
+        }
+        self.source_importing = true;
+        self.status_toast = Some("正在下载并解析自定义音源脚本…".to_string());
+        self.source_url_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let (normalized_url, text) = fetch_script_from_url(&raw_url)?;
+                    let fallback = normalized_url
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or("网络音源")
+                        .trim_end_matches(".js");
+                    let mut src = parse_script_metadata(&text, fallback)?;
+                    src.source_url = Some(normalized_url);
+                    match check_source_health(&src) {
+                        Ok(info) => {
+                            src.supported_platforms = info.sources;
+                            src.last_status = "可用".to_string();
+                            src.enabled = true;
+                        }
+                        Err(err) => {
+                            src.last_status = format!("验证失败：{err:#}");
+                            src.enabled = false;
+                        }
+                    }
+                    anyhow::Ok(src)
+                })
+                .await;
+
+            let _ = weak.update(cx, |this, cx| {
+                this.source_importing = false;
+                match result {
+                    Ok(source) => {
+                        let name = source.name.clone();
+                        let status = source.last_status.clone();
+                        this.upsert_source(source);
+                        this.status_toast = Some(format!("已导入音源「{name}」（{status}）"));
+                    }
+                    Err(err) => {
+                        this.status_toast = Some(format!("导入失败：{err:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn import_source_from_file(&mut self, cx: &mut Context<Self>) {
+        if self.source_importing {
+            return;
+        }
+        self.source_importing = true;
+        self.status_toast = Some("正在打开系统文件选择器…".to_string());
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let api = NativeMediaApi::global()?;
+                    let files = api.open_files(
+                        "选择自定义音源脚本 (.js)",
+                        "JavaScript 音源脚本",
+                        "*.js",
+                        false,
+                    );
+                    let Some(path) = files.into_iter().next() else {
+                        return anyhow::Ok(None);
+                    };
+                    let text = std::fs::read_to_string(&path)?;
+                    let fallback = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("本地音源");
+                    let mut src = parse_script_metadata(&text, fallback)?;
+                    match check_source_health(&src) {
+                        Ok(info) => {
+                            src.supported_platforms = info.sources;
+                            src.last_status = "可用".to_string();
+                            src.enabled = true;
+                        }
+                        Err(err) => {
+                            src.last_status = format!("验证失败：{err:#}");
+                            src.enabled = false;
+                        }
+                    }
+                    anyhow::Ok(Some(src))
+                })
+                .await;
+
+            let _ = weak.update(cx, |this, cx| {
+                this.source_importing = false;
+                match result {
+                    Ok(Some(source)) => {
+                        let name = source.name.clone();
+                        let status = source.last_status.clone();
+                        this.upsert_source(source);
+                        this.status_toast = Some(format!("已导入本地音源「{name}」（{status}）"));
+                    }
+                    Ok(None) => {
+                        this.status_toast = None;
+                    }
+                    Err(err) => {
+                        this.status_toast = Some(format!("导入失败：{err:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn upsert_source(&mut self, source: StoredSource) {
+        if let Some(existing) = self.sources.iter_mut().find(|s| s.id == source.id) {
+            *existing = source;
+        } else {
+            self.sources.insert(0, source);
+        }
+        if self.sources.len() > 30 {
+            self.sources.truncate(30);
+        }
+        self.save_sources();
+    }
+
+    pub(crate) fn verify_source_by_id(&mut self, source_id: String, cx: &mut Context<Self>) {
+        let Some(source) = self.sources.iter().find(|s| s.id == source_id).cloned() else {
+            return;
+        };
+        self.source_busy_id = Some(source_id.clone());
+        self.status_toast = Some(format!("正在沙箱验证音源「{}」…", source.name));
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { check_source_health(&source) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.source_busy_id.as_deref() == Some(source_id.as_str()) {
+                    this.source_busy_id = None;
+                }
+                if let Some(slot) = this.sources.iter_mut().find(|s| s.id == source_id) {
+                    match res {
+                        Ok(info) => {
+                            let count = info.sources.len();
+                            slot.supported_platforms = info.sources;
+                            slot.last_status = "可用".to_string();
+                            this.status_toast =
+                                Some(format!("音源「{}」验证通过，支持 {count} 个平台", slot.name));
+                        }
+                        Err(err) => {
+                            slot.last_status = format!("验证失败：{err:#}");
+                            this.status_toast = Some(format!("音源验证失败：{err:#}"));
+                        }
+                    }
+                }
+                this.save_sources();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn refresh_source_by_id(&mut self, source_id: String, cx: &mut Context<Self>) {
+        let Some(source) = self.sources.iter().find(|s| s.id == source_id).cloned() else {
+            return;
+        };
+        let Some(url) = source.source_url.clone() else {
+            return;
+        };
+        self.source_busy_id = Some(source_id.clone());
+        self.status_toast = Some(format!("正在从链接更新「{}」…", source.name));
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let (norm, text) = fetch_script_from_url(&url)?;
+                    let mut updated = parse_script_metadata(&text, &source.name)?;
+                    updated.id = source.id.clone();
+                    updated.source_url = Some(norm);
+                    updated.enabled = source.enabled;
+                    match check_source_health(&updated) {
+                        Ok(info) => {
+                            updated.supported_platforms = info.sources;
+                            updated.last_status = "可用".to_string();
+                        }
+                        Err(err) => {
+                            updated.last_status = format!("验证失败：{err:#}");
+                        }
+                    }
+                    anyhow::Ok(updated)
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.source_busy_id.as_deref() == Some(source_id.as_str()) {
+                    this.source_busy_id = None;
+                }
+                match res {
+                    Ok(updated) => {
+                        let name = updated.name.clone();
+                        let ver = updated.version.clone();
+                        this.upsert_source(updated);
+                        this.status_toast = Some(format!("已更新「{name}」至 v{ver}"));
+                    }
+                    Err(err) => {
+                        this.status_toast = Some(format!("更新音源失败：{err:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // -----------------------------------------------------------------------
+    // Online Search actions
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn run_online_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.search_input.read(cx).value().trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let scope = self.search_scope;
+        self.searching = true;
+        self.selected_track_ids.clear();
+        self.status_toast = Some(format!("正在搜索「{query}」…"));
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match scope {
+                        SearchScope::All => Ok(search_aggregated(&query, 15)),
+                        SearchScope::Wy => search_platform(MusicSource::Wy, &query, 1, 30),
+                        SearchScope::Tx => search_platform(MusicSource::Tx, &query, 1, 30),
+                        SearchScope::Kw => search_platform(MusicSource::Kw, &query, 1, 30),
+                        SearchScope::Kg => search_platform(MusicSource::Kg, &query, 1, 30),
+                    }
+                })
+                .await;
+
+            let _ = weak.update(cx, |this, cx| {
+                this.searching = false;
+                match result {
+                    Ok(tracks) => {
+                        let count = tracks.len();
+                        let cover_urls: Vec<String> = tracks
+                            .iter()
+                            .filter_map(|t| t.cover_url.clone())
+                            .collect();
+                        this.search_results = tracks;
+                        this.status_toast = Some(format!("共找到 {count} 首歌曲"));
+                        this.cache_cover_urls_async(cover_urls, cx);
+                    }
+                    Err(err) => {
+                        this.status_toast = Some(format!("搜索失败：{err:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // -----------------------------------------------------------------------
+    // Discover & Share Import actions
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn load_discover_overview(&mut self, source: MusicSource, cx: &mut Context<Self>) {
+        self.discover_source = source;
+        self.discover_detail = None;
+        self.discover_loading = true;
+        self.selected_track_ids.clear();
+        self.multi_select_mode = false;
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { get_hot_playlists(source, 1, 18) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.discover_source != source {
+                    return;
+                }
+                this.discover_loading = false;
+                match res {
+                    Ok(list) => {
+                        let urls: Vec<String> =
+                            list.iter().filter_map(|p| p.cover_url.clone()).collect();
+                        this.discover_playlists = list;
+                        this.cache_cover_urls_async(urls, cx);
+                    }
+                    Err(err) => {
+                        this.status_toast = Some(format!("加载热门歌单失败：{err:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_discover_playlist(
+        &mut self,
+        source: MusicSource,
+        playlist_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.discover_loading = true;
+        self.selected_track_ids.clear();
+        self.multi_select_mode = false;
+        self.status_toast = Some("正在加载歌单曲目…".to_string());
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { get_playlist_detail(source, &playlist_id) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.discover_loading = false;
+                match res {
+                    Ok(detail) => {
+                        let mut urls: Vec<String> = detail
+                            .tracks
+                            .iter()
+                            .filter_map(|t| t.cover_url.clone())
+                            .collect();
+                        if let Some(c) = detail.cover_url.clone() {
+                            urls.insert(0, c);
+                        }
+                        this.status_toast =
+                            Some(format!("已加载「{}」（{} 首）", detail.name, detail.tracks.len()));
+                        this.discover_detail = Some(detail);
+                        this.cache_cover_urls_async(urls, cx);
+                    }
+                    Err(err) => {
+                        this.status_toast = Some(format!("加载歌单失败：{err:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_discover_leaderboard(
+        &mut self,
+        board: LeaderboardItem,
+        cx: &mut Context<Self>,
+    ) {
+        let name = board.name.clone();
+        self.discover_loading = true;
+        self.selected_track_ids.clear();
+        self.multi_select_mode = false;
+        self.status_toast = Some(format!("正在加载「{name}」…"));
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { get_leaderboard_detail(&board) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.discover_loading = false;
+                match res {
+                    Ok(detail) => {
+                        let urls: Vec<String> = detail
+                            .tracks
+                            .iter()
+                            .filter_map(|t| t.cover_url.clone())
+                            .collect();
+                        this.status_toast =
+                            Some(format!("已加载「{}」（{} 首）", detail.name, detail.tracks.len()));
+                        this.discover_detail = Some(detail);
+                        this.cache_cover_urls_async(urls, cx);
+                    }
+                    Err(err) => {
+                        this.status_toast = Some(format!("加载榜单失败：{err:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn import_network_playlist_from_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = self.share_url_input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            self.status_toast = Some("请粘贴网易云 / QQ / 酷我歌单分享链接或纯数字 ID".to_string());
+            cx.notify();
+            return;
+        }
+        self.discover_loading = true;
+        self.status_toast = Some("正在解析网络歌单链接…".to_string());
+        self.share_url_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+
+        cx.spawn(async move |weak, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { import_shared_playlist(&raw) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.discover_loading = false;
+                match res {
+                    Ok(detail) => {
+                        let urls: Vec<String> = detail
+                            .tracks
+                            .iter()
+                            .filter_map(|t| t.cover_url.clone())
+                            .collect();
+                        this.status_toast = Some(format!(
+                            "已解析歌单「{}」（{} 首），可试听或一键存入自建歌单",
+                            detail.name,
+                            detail.tracks.len()
+                        ));
+                        this.discover_detail = Some(detail);
+                        this.cache_cover_urls_async(urls, cx);
+                    }
+                    Err(err) => {
+                        this.status_toast = Some(format!("歌单解析失败：{err:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // -----------------------------------------------------------------------
+    // Batch Download actions (with downward quality fallback)
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn enqueue_batch_downloads(
+        &mut self,
+        tracks: Vec<Track>,
+        preferred: AudioQuality,
+        cx: &mut Context<Self>,
+    ) {
+        if tracks.is_empty() {
+            return;
+        }
+        if !self.sources.iter().any(|s| s.enabled) {
+            self.status_toast = Some("请先在「音源」页导入并启用至少一个自定义音源".to_string());
+            cx.notify();
+            return;
+        }
+        let mut to_run = Vec::new();
+        for track in tracks {
+            if self.downloaded_quality(&track.id).is_some() {
+                continue;
+            }
+            if self
+                .download_tasks
+                .iter()
+                .any(|t| t.track_id == track.id && matches!(t.status, DownloadStatus::Queued | DownloadStatus::Resolving | DownloadStatus::Downloading))
+            {
+                continue;
+            }
+            self.download_tasks.insert(
+                0,
+                DownloadTaskState {
+                    track_id: track.id.clone(),
+                    title: track.title.clone(),
+                    artist: track.artist.clone(),
+                    target_quality: preferred,
+                    resolved_quality: None,
+                    status: DownloadStatus::Queued,
+                    progress: 0.0,
+                    error: None,
+                },
+            );
+            to_run.push(track);
+        }
+        if to_run.is_empty() {
+            self.status_toast = Some("所选歌曲均已下载或正在队列中".to_string());
+            cx.notify();
+            return;
+        }
+
+        let count = to_run.len();
+        self.status_toast = Some(format!(
+            "已加入 {count} 首歌曲至下载队列（优先 {}，自动向下兼容）",
+            preferred.downloaded_label()
+        ));
+        self.multi_select_mode = false;
+        self.selected_track_ids.clear();
+        cx.notify();
+
+        let sources = self.sources.clone();
+        let downloads_dir = self.download_store.downloads_dir();
+        let progress_shared: Arc<Mutex<Vec<(String, DownloadStatus, Option<AudioQuality>, f32, Option<String>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let completed_shared: Arc<Mutex<Vec<DownloadRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        let done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let prog_worker = Arc::clone(&progress_shared);
+        let comp_worker = Arc::clone(&completed_shared);
+        let done_worker = Arc::clone(&done_flag);
+
+        std::thread::spawn(move || {
+            for track in to_run {
+                let tid = track.id.clone();
+                let res = download_track_with_fallback(
+                    &track,
+                    preferred,
+                    &downloads_dir,
+                    |quality| {
+                        resolve_playable_url(&sources, &track, quality).map(|r| r.url)
+                    },
+                    |status, resolved_q, frac| {
+                        if let Ok(mut guard) = prog_worker.lock() {
+                            guard.push((tid.clone(), status, resolved_q, frac, None));
+                        }
+                    },
+                );
+                match res {
+                    Ok(record) => {
+                        if let Ok(mut guard) = comp_worker.lock() {
+                            guard.push(record);
+                        }
+                    }
+                    Err(err) => {
+                        if let Ok(mut guard) = prog_worker.lock() {
+                            guard.push((
+                                tid.clone(),
+                                DownloadStatus::Failed,
+                                None,
+                                0.0,
+                                Some(format!("{err:#}")),
+                            ));
+                        }
+                    }
+                }
+            }
+            done_worker.store(true, std::sync::atomic::Ordering::Release);
+        });
+
+        cx.spawn(async move |weak, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(180)).await;
+            let updates = progress_shared
+                .lock()
+                .map(|mut g| std::mem::take(&mut *g))
+                .unwrap_or_default();
+            let newly_done = completed_shared
+                .lock()
+                .map(|mut g| std::mem::take(&mut *g))
+                .unwrap_or_default();
+            let finished = done_flag.load(std::sync::atomic::Ordering::Acquire);
+
+            if !updates.is_empty() || !newly_done.is_empty() || finished {
+                let keep = weak
+                    .update(cx, |this, cx| {
+                        for (tid, status, resolved_q, frac, err) in updates {
+                            if let Some(task) =
+                                this.download_tasks.iter_mut().find(|t| t.track_id == tid)
+                            {
+                                task.status = status;
+                                if resolved_q.is_some() {
+                                    task.resolved_quality = resolved_q;
+                                }
+                                task.progress = frac;
+                                if err.is_some() {
+                                    task.error = err;
+                                }
+                            }
+                        }
+                        if !newly_done.is_empty() {
+                            for rec in newly_done {
+                                this.downloads.retain(|r| r.track_id != rec.track_id);
+                                this.downloads.insert(0, rec);
+                            }
+                            this.save_downloads();
+                        }
+                        if finished {
+                            this.status_toast = Some("批量下载队列已处理完毕".to_string());
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !keep || finished {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn remove_download_by_id(&mut self, track_id: &str, cx: &mut Context<Self>) {
+        if let Some(pos) = self.downloads.iter().position(|r| r.track_id == track_id) {
+            let removed = self.downloads.remove(pos);
+            let _ = std::fs::remove_file(&removed.file_path);
+            self.save_downloads();
+            self.status_toast = Some(format!("已删除离线文件「{}」", removed.track.title));
+            cx.notify();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Shared UI Helpers: Quality Selector & Online Track Table with Multi-Select
+    // -----------------------------------------------------------------------
+
+    fn render_quality_picker(
+        &self,
+        p: LxPalette,
+        prefix: &'static str,
+        current: AudioQuality,
+        for_playback: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut row = h_flex().items_center().gap(px(4.));
+        for q in AudioQuality::all().iter().copied() {
+            let active = q == current;
+            let id = SharedString::from(format!("{prefix}-q-{}", q.lx_type()));
+            row = row.child(
+                div()
+                    .id(id)
+                    .cursor_pointer()
+                    .px(px(9.))
+                    .py(px(4.))
+                    .rounded(px(99.))
+                    .bg(if active { p.accent } else { p.surface_elevated })
+                    .border_1()
+                    .border_color(if active { p.accent } else { p.hairline })
+                    .text_size(px(11.))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if active {
+                        rgb(0x04141F).into()
+                    } else {
+                        p.text_secondary
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if for_playback {
+                            this.library.preferred_quality = q;
+                            this.save_library();
+                        } else {
+                            this.download_quality = q;
+                        }
+                        cx.notify();
+                    }))
+                    .child(q.downloaded_label()),
+            );
+        }
+        row
+    }
+
+    pub(crate) fn render_downloaded_badge(&self, p: LxPalette, track_id: &str) -> Option<AnyElement> {
+        let q = self.downloaded_quality(track_id)?;
+        Some(
+            div()
+                .px(px(7.))
+                .py(px(2.))
+                .rounded(px(6.))
+                .bg(rgba(0x10B98126))
+                .border_1()
+                .border_color(rgba(0x10B98155))
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.success)
+                .child(q.downloaded_label())
+                .into_any_element(),
+        )
+    }
+
+    fn render_multi_select_toolbar(
+        &self,
+        p: LxPalette,
+        prefix: &'static str,
+        tracks: &[Track],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let total = tracks.len();
+        let selected_count = tracks
+            .iter()
+            .filter(|t| self.selected_track_ids.contains(&t.id))
+            .count();
+        let all_ids: HashSet<String> = tracks.iter().map(|t| t.id.clone()).collect();
+        let selected_tracks: Vec<Track> = tracks
+            .iter()
+            .filter(|t| self.selected_track_ids.contains(&t.id))
+            .cloned()
+            .collect();
+        let preferred = self.download_quality;
+
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{prefix}-toggle-multi")))
+                            .cursor_pointer()
+                            .px(px(11.))
+                            .py(px(5.))
+                            .rounded(px(99.))
+                            .bg(if self.multi_select_mode {
+                                p.accent_soft
+                            } else {
+                                p.surface
+                            })
+                            .border_1()
+                            .border_color(if self.multi_select_mode {
+                                p.accent_border
+                            } else {
+                                p.hairline
+                            })
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if self.multi_select_mode {
+                                p.accent
+                            } else {
+                                p.text_secondary
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.multi_select_mode = !this.multi_select_mode;
+                                if !this.multi_select_mode {
+                                    this.selected_track_ids.clear();
+                                }
+                                cx.notify();
+                            }))
+                            .child(if self.multi_select_mode {
+                                "退出多选"
+                            } else {
+                                "多选下载"
+                            }),
+                    )
+                    .when(self.multi_select_mode, |el| {
+                        let all_selected = total > 0 && selected_count == total;
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("{prefix}-select-all")))
+                                .cursor_pointer()
+                                .px(px(10.))
+                                .py(px(5.))
+                                .rounded(px(99.))
+                                .bg(p.surface)
+                                .border_1()
+                                .border_color(p.hairline)
+                                .text_size(px(11.5))
+                                .text_color(p.text_secondary)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if all_selected {
+                                        this.selected_track_ids.clear();
+                                    } else {
+                                        this.selected_track_ids = all_ids.clone();
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(if all_selected { "取消全选" } else { "全选本页" }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(p.text_secondary)
+                                .child(format!("已选 {selected_count} 首")),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.text_tertiary)
+                            .child("下载音质"),
+                    )
+                    .child(self.render_quality_picker(p, prefix, preferred, false, cx))
+                    .when(self.multi_select_mode && selected_count > 0, |el| {
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("{prefix}-batch-dl")))
+                                .cursor_pointer()
+                                .px(px(13.))
+                                .py(px(5.))
+                                .rounded(px(99.))
+                                .bg(p.accent)
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0x04141F))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.enqueue_batch_downloads(
+                                        selected_tracks.clone(),
+                                        preferred,
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    Icon::new(IconName::Download)
+                                        .size(px(13.))
+                                        .text_color(rgb(0x04141F)),
+                                )
+                                .child(format!("批量下载 ({selected_count})")),
+                        )
+                    }),
+            )
+    }
+
+    fn render_online_track_list(
+        &self,
+        p: LxPalette,
+        prefix: &'static str,
+        tracks: Vec<Track>,
+        empty_title: &'static str,
+        empty_hint: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if tracks.is_empty() {
+            return v_flex()
+                .flex_1()
+                .w_full()
+                .rounded(px(18.))
+                .bg(p.surface)
+                .border_1()
+                .border_color(p.hairline)
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .child(Icon::new(IconName::Search).size(px(28.)).text_color(p.text_tertiary))
+                .child(
+                    div()
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text_primary)
+                        .child(empty_title),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(p.text_secondary)
+                        .child(empty_hint),
+                )
+                .into_any_element();
+        }
+
+        let playing_id = self.snapshot.current_track.as_ref().map(|t| t.id.as_str());
+        let preferred_dl = self.download_quality;
+        let mut rows = v_flex().gap(px(4.));
+
+        for (idx, track) in tracks.iter().enumerate() {
+            let is_current = playing_id == Some(track.id.as_str());
+            let is_fav = self.library.is_favorite(&track.id);
+            let is_selected = self.selected_track_ids.contains(&track.id);
+            let cover_local = self.resolved_cover_for(track);
+            let tracks_for_play = tracks.clone();
+            let track_for_fav = track.clone();
+            let track_for_pl = track.clone();
+            let track_for_dl = track.clone();
+            let tid_toggle = track.id.clone();
+            let multi_mode = self.multi_select_mode;
+            let alt_count = track.alternates.len();
+
+            let row_id = SharedString::from(format!("{prefix}-row-{idx}-{}", track.id));
+            let dl_id = SharedString::from(format!("{prefix}-dl-{idx}-{}", track.id));
+            let fav_id = SharedString::from(format!("{prefix}-fav-{idx}-{}", track.id));
+            let add_id = SharedString::from(format!("{prefix}-add-{idx}-{}", track.id));
+
+            rows = rows.child(
+                h_flex()
+                    .id(row_id)
+                    .w_full()
+                    .h(px(58.))
+                    .px(px(12.))
+                    .rounded(px(12.))
+                    .cursor_pointer()
+                    .items_center()
+                    .gap(px(12.))
+                    .when(is_current || is_selected, |el| {
+                        el.bg(p.accent_soft)
+                            .border_1()
+                            .border_color(p.accent_border)
+                    })
+                    .when(!is_current && !is_selected, |el| {
+                        el.hover(move |s| s.bg(p.surface_hover))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if multi_mode {
+                            if !this.selected_track_ids.remove(&tid_toggle) {
+                                this.selected_track_ids.insert(tid_toggle.clone());
+                            }
+                            cx.notify();
+                        } else {
+                            this.play_tracks(tracks_for_play.clone(), idx, window, cx);
+                        }
+                    }))
+                    .when(multi_mode, |el| {
+                        el.child(
+                            div()
+                                .size(px(18.))
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(if is_selected {
+                                    p.accent
+                                } else {
+                                    p.hairline_strong
+                                })
+                                .bg(if is_selected { p.accent } else { p.surface_elevated })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(is_selected, |box_el| {
+                                    box_el.child(
+                                        Icon::new(IconName::Check)
+                                            .size(px(12.))
+                                            .text_color(rgb(0x04141F)),
+                                    )
+                                }),
+                        )
+                    })
+                    .child(
+                        div()
+                            .w(px(24.))
+                            .text_size(px(12.))
+                            .text_color(if is_current { p.accent } else { p.text_tertiary })
+                            .child(format!("{:02}", idx + 1)),
+                    )
+                    .child(render_cover_art(cover_local.as_deref(), 40., 8.))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if is_current {
+                                                p.accent
+                                            } else {
+                                                p.text_primary
+                                            })
+                                            .child(track.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(p.surface_elevated)
+                                            .text_size(px(10.))
+                                            .text_color(p.text_tertiary)
+                                            .child(track.source.short_badge()),
+                                    )
+                                    .when(alt_count > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(p.accent_soft)
+                                                .text_size(px(10.))
+                                                .text_color(p.accent)
+                                                .child(format!("+{alt_count} 源")),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(p.text_secondary)
+                                    .child(track.artist.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(160.))
+                            .overflow_hidden()
+                            .text_size(px(12.))
+                            .text_color(p.text_tertiary)
+                            .child(if track.album.is_empty() {
+                                "—".to_string()
+                            } else {
+                                track.album.clone()
+                            }),
+                    )
+                    // Right-side downloaded-only quality badge (Hi-Res / FLAC / 320k / 128k)
+                    .when_some(self.render_downloaded_badge(p, &track.id), |el, badge| {
+                        el.child(badge)
+                    })
+                    .child(
+                        div()
+                            .w(px(44.))
+                            .text_size(px(12.))
+                            .text_color(p.text_tertiary)
+                            .child(track.formatted_duration()),
+                    )
+                    .child(
+                        div()
+                            .id(dl_id)
+                            .cursor_pointer()
+                            .size(px(28.))
+                            .rounded(px(99.))
+                            .hover(move |s| s.bg(p.surface_elevated))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.enqueue_batch_downloads(
+                                    vec![track_for_dl.clone()],
+                                    preferred_dl,
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                Icon::new(IconName::Download)
+                                    .size(px(14.))
+                                    .text_color(if self.downloaded_quality(&track.id).is_some() {
+                                        p.success
+                                    } else {
+                                        p.text_secondary
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(fav_id)
+                            .cursor_pointer()
+                            .size(px(28.))
+                            .rounded(px(99.))
+                            .hover(move |s| s.bg(p.surface_elevated))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_track_favorite(&track_for_fav, cx);
+                            }))
+                            .child(
+                                Icon::new(IconName::Heart)
+                                    .size(px(14.))
+                                    .text_color(if is_fav { p.danger } else { p.text_tertiary }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(add_id)
+                            .cursor_pointer()
+                            .size(px(28.))
+                            .rounded(px(99.))
+                            .hover(move |s| s.bg(p.surface_elevated))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.adding_track_to_playlist = Some(track_for_pl.clone());
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(IconName::Plus)
+                                    .size(px(14.))
+                                    .text_color(p.text_secondary),
+                            ),
+                    ),
+            );
+        }
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .rounded(px(18.))
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.hairline)
+            .p(px(10.))
+            .child(
+                div()
+                    .id(SharedString::from(format!("{prefix}-table-scroll")))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(rows),
+            )
+            .into_any_element()
+    }
+
+    // -----------------------------------------------------------------------
+    // Page 1: Sources (`Destination::Sources`)
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn render_sources_page(
+        &self,
+        p: LxPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let enabled_count = self.sources.iter().filter(|s| s.enabled).count();
+
+        let mut source_cards = v_flex().gap(px(10.));
+        for src in &self.sources {
+            let sid_toggle = src.id.clone();
+            let sid_verify = src.id.clone();
+            let sid_refresh = src.id.clone();
+            let sid_del = src.id.clone();
+            let busy = self.source_busy_id.as_deref() == Some(src.id.as_str());
+            let has_url = src.source_url.is_some();
+            let ok_status = src.last_status == "可用";
+            let fail_status = src.last_status.starts_with("验证失败");
+
+            let mut platform_pills = h_flex().flex_wrap().items_center().gap(px(5.));
+            let mut plats: Vec<(&String, &Vec<String>)> =
+                src.supported_platforms.iter().collect();
+            plats.sort_by_key(|(k, _)| *k);
+            for (code, qualities) in plats {
+                let label = MusicSource::from_code(code)
+                    .map(|m| m.short_badge())
+                    .unwrap_or(code.as_str());
+                let q_hint = if qualities.is_empty() {
+                    label.to_string()
+                } else {
+                    format!("{label} ({})", qualities.join("/"))
+                };
+                platform_pills = platform_pills.child(
+                    div()
+                        .px(px(7.))
+                        .py(px(2.))
+                        .rounded(px(6.))
+                        .bg(p.surface_elevated)
+                        .text_size(px(10.5))
+                        .text_color(p.text_secondary)
+                        .child(q_hint),
+                );
+            }
+
+            source_cards = source_cards.child(
+                v_flex()
+                    .w_full()
+                    .p(px(16.))
+                    .rounded(px(16.))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(if src.enabled {
+                        p.accent_border
+                    } else {
+                        p.hairline
+                    })
+                    .gap(px(10.))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(3.))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(15.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.text_primary)
+                                                    .child(src.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(6.))
+                                                    .py(px(1.))
+                                                    .rounded(px(99.))
+                                                    .bg(p.surface_elevated)
+                                                    .text_size(px(10.5))
+                                                    .text_color(p.text_secondary)
+                                                    .child(format!(
+                                                        "v{}",
+                                                        src.version.trim_start_matches(['v', 'V'])
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(7.))
+                                                    .py(px(1.))
+                                                    .rounded(px(99.))
+                                                    .bg(if ok_status {
+                                                        rgba(0x10B98124).into()
+                                                    } else if fail_status {
+                                                        rgba(0xFB718524).into()
+                                                    } else {
+                                                        p.surface_elevated
+                                                    })
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if ok_status {
+                                                        p.success
+                                                    } else if fail_status {
+                                                        p.danger
+                                                    } else {
+                                                        p.text_tertiary
+                                                    })
+                                                    .child(if busy {
+                                                        "验证中…".to_string()
+                                                    } else {
+                                                        src.last_status.clone()
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(p.text_secondary)
+                                            .child(if src.description.is_empty() {
+                                                format!("作者：{}", src.author)
+                                            } else {
+                                                format!("{} · {}", src.author, src.description)
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("src-toggle-{}", src.id)))
+                                            .cursor_pointer()
+                                            .px(px(11.))
+                                            .py(px(5.))
+                                            .rounded(px(99.))
+                                            .bg(if src.enabled {
+                                                p.accent
+                                            } else {
+                                                p.surface_elevated
+                                            })
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if src.enabled {
+                                                rgb(0x04141F).into()
+                                            } else {
+                                                p.text_secondary
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(slot) = this
+                                                    .sources
+                                                    .iter_mut()
+                                                    .find(|s| s.id == sid_toggle)
+                                                {
+                                                    slot.enabled = !slot.enabled;
+                                                }
+                                                this.save_sources();
+                                                cx.notify();
+                                            }))
+                                            .child(if src.enabled { "已启用" } else { "启用" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("src-verify-{}", src.id)))
+                                            .cursor_pointer()
+                                            .px(px(10.))
+                                            .py(px(5.))
+                                            .rounded(px(99.))
+                                            .bg(p.surface_elevated)
+                                            .border_1()
+                                            .border_color(p.hairline)
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_primary)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.verify_source_by_id(sid_verify.clone(), cx);
+                                            }))
+                                            .child("验证"),
+                                    )
+                                    .when(has_url, |el| {
+                                        el.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "src-refresh-{}",
+                                                    src.id
+                                                )))
+                                                .cursor_pointer()
+                                                .px(px(10.))
+                                                .py(px(5.))
+                                                .rounded(px(99.))
+                                                .bg(p.surface_elevated)
+                                                .border_1()
+                                                .border_color(p.hairline)
+                                                .text_size(px(11.5))
+                                                .text_color(p.text_secondary)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.refresh_source_by_id(
+                                                        sid_refresh.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child("更新"),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("src-del-{}", src.id)))
+                                            .cursor_pointer()
+                                            .size(px(28.))
+                                            .rounded(px(99.))
+                                            .hover(move |s| s.bg(p.surface_elevated))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.sources.retain(|s| s.id != sid_del);
+                                                this.save_sources();
+                                                this.status_toast = Some("已删除音源".to_string());
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                Icon::new(IconName::X)
+                                                    .size(px(13.))
+                                                    .text_color(p.danger),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .when(!src.supported_platforms.is_empty(), |el| {
+                        el.child(platform_pills)
+                    }),
+            );
+        }
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .gap(px(14.))
+            .child(
+                v_flex()
+                    .w_full()
+                    .p(px(16.))
+                    .rounded(px(16.))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.hairline)
+                    .gap(px(12.))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().flex_1().child(Input::new(&self.source_url_input)))
+                            .child(
+                                div()
+                                    .id("src-import-url")
+                                    .cursor_pointer()
+                                    .px(px(14.))
+                                    .py(px(7.))
+                                    .rounded(px(99.))
+                                    .bg(p.accent)
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x04141F))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.import_source_from_url(window, cx);
+                                    }))
+                                    .child(if self.source_importing {
+                                        "导入中…"
+                                    } else {
+                                        "链接导入"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("src-import-file")
+                                    .cursor_pointer()
+                                    .px(px(12.))
+                                    .py(px(7.))
+                                    .rounded(px(99.))
+                                    .bg(p.surface_elevated)
+                                    .border_1()
+                                    .border_color(p.hairline_strong)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_size(px(12.5))
+                                    .text_color(p.text_primary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.import_source_from_file(cx);
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::FileCode)
+                                            .size(px(14.))
+                                            .text_color(p.accent),
+                                    )
+                                    .child("导入本地 .js"),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(p.text_secondary)
+                                    .child(format!(
+                                        "已导入 {} 个脚本 · 当前启用 {} 个 · 支持 GitHub 链接自动转 Raw",
+                                        self.sources.len(),
+                                        enabled_count
+                                    )),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_tertiary)
+                                            .child("在线播放优先音质"),
+                                    )
+                                    .child(self.render_quality_picker(
+                                        p,
+                                        "play-pref",
+                                        self.library.preferred_quality,
+                                        true,
+                                        cx,
+                                    )),
+                            ),
+                    ),
+            )
+            .child(if self.sources.is_empty() {
+                v_flex()
+                    .flex_1()
+                    .w_full()
+                    .rounded(px(18.))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.hairline)
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.))
+                    .child(Icon::new(IconName::Zap).size(px(28.)).text_color(p.text_tertiary))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child("尚未导入自定义音源"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(p.text_secondary)
+                            .child("在上方粘贴 LX 音源 .js 链接或选择本地脚本文件即可启用在线播放与批量下载"),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .id("sources-list-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(source_cards)
+                    .into_any_element()
+            })
+            .into_any_element()
+    }
+
+    // -----------------------------------------------------------------------
+    // Page 2: Search (`Destination::Search`)
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn render_search_page(
+        &self,
+        p: LxPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut scope_pills = h_flex().items_center().gap(px(6.));
+        for scope in SearchScope::all().iter().copied() {
+            let active = self.search_scope == scope;
+            scope_pills = scope_pills.child(
+                div()
+                    .id(SharedString::from(format!("search-scope-{scope:?}")))
+                    .cursor_pointer()
+                    .px(px(12.))
+                    .py(px(5.))
+                    .rounded(px(99.))
+                    .bg(if active { p.accent_soft } else { p.surface })
+                    .border_1()
+                    .border_color(if active {
+                        p.accent_border
+                    } else {
+                        p.hairline
+                    })
+                    .text_size(px(12.))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if active { p.accent } else { p.text_secondary })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.search_scope = scope;
+                        if !this.search_input.read(cx).value().trim().is_empty() {
+                            this.run_online_search(cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }))
+                    .child(scope.label()),
+            );
+        }
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .gap(px(12.))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(div().flex_1().child(Input::new(&self.search_input)))
+                    .child(
+                        div()
+                            .id("search-submit-btn")
+                            .cursor_pointer()
+                            .px(px(18.))
+                            .py(px(8.))
+                            .rounded(px(99.))
+                            .bg(p.accent)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0x04141F))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.run_online_search(cx);
+                            }))
+                            .child(Icon::new(IconName::Search).size(px(14.)).text_color(rgb(0x04141F)))
+                            .child(if self.searching { "搜索中…" } else { "搜索" }),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(scope_pills),
+            )
+            .when(!self.search_results.is_empty(), |el| {
+                el.child(self.render_multi_select_toolbar(
+                    p,
+                    "search",
+                    &self.search_results,
+                    cx,
+                ))
+            })
+            .child(self.render_online_track_list(
+                p,
+                "search",
+                self.search_results.clone(),
+                if self.searching {
+                    "正在跨平台检索歌曲…"
+                } else {
+                    "输入歌名、歌手或专辑开始搜索"
+                },
+                "支持聚合（网易云 / QQ / 酷我 / 酷狗）与单平台精准搜索，支持多选批量下载",
+                cx,
+            ))
+            .into_any_element()
+    }
+
+    // -----------------------------------------------------------------------
+    // Page 3: Discover (`Destination::Discover`)
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn render_discover_page(
+        &self,
+        p: LxPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if let Some(detail) = self.discover_detail.clone() {
+            let play_all = detail.tracks.clone();
+            let detail_cover = detail
+                .cover_url
+                .as_deref()
+                .and_then(|u| self.cover_cache_map.get(u).map(String::as_str));
+            let detail_for_save = detail.clone();
+
+            return v_flex()
+                .flex_1()
+                .min_h_0()
+                .gap(px(12.))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .p(px(16.))
+                        .rounded(px(16.))
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(p.hairline)
+                        .items_center()
+                        .gap(px(16.))
+                        .child(render_cover_art(detail_cover, 76., 12.))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(5.))
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .id("disc-back")
+                                                .cursor_pointer()
+                                                .px(px(9.))
+                                                .py(px(4.))
+                                                .rounded(px(99.))
+                                                .bg(p.surface_elevated)
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .text_size(px(11.5))
+                                                .text_color(p.text_secondary)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.discover_detail = None;
+                                                    this.multi_select_mode = false;
+                                                    this.selected_track_ids.clear();
+                                                    cx.notify();
+                                                }))
+                                                .child(
+                                                    Icon::new(IconName::ChevronLeft)
+                                                        .size(px(13.))
+                                                        .text_color(p.text_secondary),
+                                                )
+                                                .child("返回发现"),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(7.))
+                                                .py(px(2.))
+                                                .rounded(px(6.))
+                                                .bg(p.accent_soft)
+                                                .text_size(px(10.5))
+                                                .text_color(p.accent)
+                                                .child(detail.source.display_name()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(18.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(p.text_primary)
+                                        .child(detail.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(p.text_secondary)
+                                        .child(format!(
+                                            "{} · {} 首歌曲",
+                                            if detail.creator.is_empty() {
+                                                detail.source.display_name()
+                                            } else {
+                                                detail.creator.as_str()
+                                            },
+                                            detail.tracks.len()
+                                        )),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .id("disc-detail-play-all")
+                                        .cursor_pointer()
+                                        .px(px(14.))
+                                        .py(px(7.))
+                                        .rounded(px(99.))
+                                        .bg(p.accent)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0x04141F))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if !play_all.is_empty() {
+                                                this.play_tracks(play_all.clone(), 0, window, cx);
+                                            }
+                                        }))
+                                        .child(
+                                            Icon::new(IconName::Play)
+                                                .size(px(13.))
+                                                .text_color(rgb(0x04141F)),
+                                        )
+                                        .child("播放全部"),
+                                )
+                                .child(
+                                    div()
+                                        .id("disc-detail-save-pl")
+                                        .cursor_pointer()
+                                        .px(px(12.))
+                                        .py(px(7.))
+                                        .rounded(px(99.))
+                                        .bg(p.surface_elevated)
+                                        .border_1()
+                                        .border_color(p.hairline_strong)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .text_size(px(12.))
+                                        .text_color(p.text_primary)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let pid = this
+                                                .library
+                                                .create_playlist(&detail_for_save.name);
+                                            for t in &detail_for_save.tracks {
+                                                this.library.add_track_to_playlist(&pid, t);
+                                            }
+                                            this.save_library();
+                                            this.destination = Destination::Playlist(pid);
+                                            this.status_toast = Some(format!(
+                                                "已将「{}」保存至我的歌单（{} 首）",
+                                                detail_for_save.name,
+                                                detail_for_save.tracks.len()
+                                            ));
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            Icon::new(IconName::ListMusic)
+                                                .size(px(13.))
+                                                .text_color(p.accent),
+                                        )
+                                        .child("存为我的歌单"),
+                                ),
+                        ),
+                )
+                .child(self.render_multi_select_toolbar(p, "discover", &detail.tracks, cx))
+                .child(self.render_online_track_list(
+                    p,
+                    "discover",
+                    detail.tracks,
+                    "歌单暂无可显示的曲目",
+                    "请返回重试或换一个歌单",
+                    cx,
+                ))
+                .into_any_element();
+        }
+
+        let mut platform_tabs = h_flex().items_center().gap(px(6.));
+        for src in [MusicSource::Wy, MusicSource::Tx, MusicSource::Kw] {
+            let active = self.discover_source == src;
+            platform_tabs = platform_tabs.child(
+                div()
+                    .id(SharedString::from(format!("disc-src-{}", src.code())))
+                    .cursor_pointer()
+                    .px(px(12.))
+                    .py(px(5.))
+                    .rounded(px(99.))
+                    .bg(if active { p.accent_soft } else { p.surface })
+                    .border_1()
+                    .border_color(if active {
+                        p.accent_border
+                    } else {
+                        p.hairline
+                    })
+                    .text_size(px(12.))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if active { p.accent } else { p.text_secondary })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.load_discover_overview(src, cx);
+                    }))
+                    .child(src.display_name()),
+            );
+        }
+
+        let boards = leaderboards(self.discover_source);
+        let mut board_strip = h_flex().flex_wrap().gap(px(8.));
+        for board in boards {
+            let b_click = board.clone();
+            board_strip = board_strip.child(
+                div()
+                    .id(SharedString::from(format!("board-{}", board.id)))
+                    .cursor_pointer()
+                    .px(px(14.))
+                    .py(px(9.))
+                    .rounded(px(12.))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.hairline)
+                    .hover(move |s| s.border_color(p.accent_border).bg(p.surface_elevated))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_discover_leaderboard(b_click.clone(), cx);
+                    }))
+                    .child(
+                        v_flex()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child(board.name),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(p.text_tertiary)
+                                    .child(board.subtitle),
+                            ),
+                    ),
+            );
+        }
+
+        let mut playlist_grid = h_flex().flex_wrap().gap(px(12.));
+        for pl in &self.discover_playlists {
+            let pl_src = pl.source;
+            let pl_id = pl.id.clone();
+            let cover = pl
+                .cover_url
+                .as_deref()
+                .and_then(|u| self.cover_cache_map.get(u).map(String::as_str));
+            playlist_grid = playlist_grid.child(
+                v_flex()
+                    .id(SharedString::from(format!("hot-pl-{}-{}", pl.source.code(), pl.id)))
+                    .w(px(176.))
+                    .p(px(10.))
+                    .rounded(px(14.))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.hairline)
+                    .cursor_pointer()
+                    .hover(move |s| s.border_color(p.accent_border).bg(p.surface_elevated))
+                    .gap(px(8.))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_discover_playlist(pl_src, pl_id.clone(), cx);
+                    }))
+                    .child(render_cover_art(cover, 154., 10.))
+                    .child(
+                        div()
+                            .h(px(34.))
+                            .overflow_hidden()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child(pl.name.clone()),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(11.))
+                            .text_color(p.text_tertiary)
+                            .child(if pl.play_count.is_empty() {
+                                pl.creator.clone()
+                            } else {
+                                format!("▶ {}", pl.play_count)
+                            })
+                            .when(pl.track_count > 0, |el| {
+                                el.child(format!("{} 首", pl.track_count))
+                            }),
+                    ),
+            );
+        }
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .gap(px(14.))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(platform_tabs)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().w(px(280.)).child(Input::new(&self.share_url_input)))
+                            .child(
+                                div()
+                                    .id("disc-import-share")
+                                    .cursor_pointer()
+                                    .px(px(12.))
+                                    .py(px(7.))
+                                    .rounded(px(99.))
+                                    .bg(p.accent_soft)
+                                    .border_1()
+                                    .border_color(p.accent_border)
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.accent)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.import_network_playlist_from_input(window, cx);
+                                    }))
+                                    .child("导入网络歌单"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("discover-overview-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(
+                        v_flex()
+                            .gap(px(18.))
+                            .child(
+                                v_flex()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_primary)
+                                            .child("官方榜单"),
+                                    )
+                                    .child(board_strip),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap(px(10.))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(14.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.text_primary)
+                                                    .child("热门精选歌单"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("disc-refresh-btn")
+                                                    .cursor_pointer()
+                                                    .px(px(10.))
+                                                    .py(px(4.))
+                                                    .rounded(px(99.))
+                                                    .bg(p.surface)
+                                                    .border_1()
+                                                    .border_color(p.hairline)
+                                                    .text_size(px(11.5))
+                                                    .text_color(p.text_secondary)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        let src = this.discover_source;
+                                                        this.load_discover_overview(src, cx);
+                                                    }))
+                                                    .child(if self.discover_loading {
+                                                        "加载中…"
+                                                    } else {
+                                                        "刷新"
+                                                    }),
+                                            ),
+                                    )
+                                    .child(if self.discover_playlists.is_empty() {
+                                        div()
+                                            .p(px(24.))
+                                            .rounded(px(16.))
+                                            .bg(p.surface)
+                                            .border_1()
+                                            .border_color(p.hairline)
+                                            .text_size(px(12.5))
+                                            .text_color(p.text_secondary)
+                                            .child(if self.discover_loading {
+                                                "正在加载热门歌单…"
+                                            } else {
+                                                "点击「刷新」加载当前平台的热门精选歌单"
+                                            })
+                                            .into_any_element()
+                                    } else {
+                                        playlist_grid.into_any_element()
+                                    }),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    // -----------------------------------------------------------------------
+    // Page 4: Downloads (`Destination::Downloads`)
+    // -----------------------------------------------------------------------
+
+    pub(crate) fn render_downloads_page(
+        &self,
+        p: LxPalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let offline_tracks: Vec<Track> = self
+            .downloads
+            .iter()
+            .filter(|r| Path::new(&r.file_path).is_file())
+            .map(|r| {
+                let mut t = r.track.clone();
+                t.local_path = Some(r.file_path.clone());
+                t.format_badge = Some(r.quality.downloaded_label().to_string());
+                t
+            })
+            .collect();
+        let play_all = offline_tracks.clone();
+
+        let mut task_cards = v_flex().gap(px(6.));
+        for task in self.download_tasks.iter().take(12) {
+            let status_text = match task.status {
+                DownloadStatus::Queued => "排队中".to_string(),
+                DownloadStatus::Resolving => format!(
+                    "解析 {}…",
+                    task.resolved_quality
+                        .unwrap_or(task.target_quality)
+                        .downloaded_label()
+                ),
+                DownloadStatus::Downloading => format!(
+                    "下载 {} · {}%",
+                    task.resolved_quality
+                        .unwrap_or(task.target_quality)
+                        .downloaded_label(),
+                    (task.progress * 100.0).round() as u32
+                ),
+                DownloadStatus::Completed => format!(
+                    "已完成 ({})",
+                    task.resolved_quality
+                        .unwrap_or(task.target_quality)
+                        .downloaded_label()
+                ),
+                DownloadStatus::Failed => task
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "下载失败".to_string()),
+            };
+            let status_color = match task.status {
+                DownloadStatus::Completed => p.success,
+                DownloadStatus::Failed => p.danger,
+                _ => p.accent,
+            };
+            let pct_w = (task.progress.clamp(0.0, 1.0) * 160.0).max(4.0);
+            task_cards = task_cards.child(
+                h_flex()
+                    .w_full()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .rounded(px(10.))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.hairline)
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child(format!("{} — {}", task.title, task.artist)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(status_color)
+                                    .child(status_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(160.))
+                            .h(px(6.))
+                            .rounded(px(99.))
+                            .bg(p.surface_elevated)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .w(px(pct_w))
+                                    .h_full()
+                                    .rounded(px(99.))
+                                    .bg(status_color),
+                            ),
+                    ),
+            );
+        }
+
+        let playing_id = self.snapshot.current_track.as_ref().map(|t| t.id.as_str());
+        let mut completed_rows = v_flex().gap(px(4.));
+        for (idx, rec) in self.downloads.iter().enumerate() {
+            if !Path::new(&rec.file_path).is_file() {
+                continue;
+            }
+            let is_current = playing_id == Some(rec.track_id.as_str());
+            let is_fav = self.library.is_favorite(&rec.track_id);
+            let tracks_play = offline_tracks.clone();
+            let track_fav = rec.track.clone();
+            let track_pl = rec.track.clone();
+            let tid_del = rec.track_id.clone();
+            let cover = self.resolved_cover_for(&rec.track);
+            let size_mb = format!("{:.1} MB", rec.file_size as f64 / (1024.0 * 1024.0));
+
+            completed_rows = completed_rows.child(
+                h_flex()
+                    .id(SharedString::from(format!("dl-done-{idx}-{}", rec.track_id)))
+                    .w_full()
+                    .h(px(58.))
+                    .px(px(12.))
+                    .rounded(px(12.))
+                    .cursor_pointer()
+                    .items_center()
+                    .gap(px(12.))
+                    .when(is_current, |el| {
+                        el.bg(p.accent_soft)
+                            .border_1()
+                            .border_color(p.accent_border)
+                    })
+                    .when(!is_current, |el| el.hover(move |s| s.bg(p.surface_hover)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.play_tracks(tracks_play.clone(), idx, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(24.))
+                            .text_size(px(12.))
+                            .text_color(if is_current { p.accent } else { p.text_tertiary })
+                            .child(format!("{:02}", idx + 1)),
+                    )
+                    .child(render_cover_art(cover.as_deref(), 40., 8.))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if is_current { p.accent } else { p.text_primary })
+                                    .child(rec.track.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(p.text_secondary)
+                                    .child(rec.track.artist.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.text_tertiary)
+                            .child(size_mb),
+                    )
+                    .when_some(self.render_downloaded_badge(p, &rec.track_id), |el, badge| {
+                        el.child(badge)
+                    })
+                    .child(
+                        div()
+                            .w(px(44.))
+                            .text_size(px(12.))
+                            .text_color(p.text_tertiary)
+                            .child(rec.track.formatted_duration()),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("dl-fav-{idx}-{}", rec.track_id)))
+                            .cursor_pointer()
+                            .size(px(28.))
+                            .rounded(px(99.))
+                            .hover(move |s| s.bg(p.surface_elevated))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_track_favorite(&track_fav, cx);
+                            }))
+                            .child(
+                                Icon::new(IconName::Heart)
+                                    .size(px(14.))
+                                    .text_color(if is_fav { p.danger } else { p.text_tertiary }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("dl-pl-{idx}-{}", rec.track_id)))
+                            .cursor_pointer()
+                            .size(px(28.))
+                            .rounded(px(99.))
+                            .hover(move |s| s.bg(p.surface_elevated))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.adding_track_to_playlist = Some(track_pl.clone());
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(IconName::Plus)
+                                    .size(px(14.))
+                                    .text_color(p.text_secondary),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("dl-rm-{idx}-{}", rec.track_id)))
+                            .cursor_pointer()
+                            .size(px(28.))
+                            .rounded(px(99.))
+                            .hover(move |s| s.bg(p.surface_elevated))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.remove_download_by_id(&tid_del, cx);
+                            }))
+                            .child(Icon::new(IconName::X).size(px(13.)).text_color(p.danger)),
+                    ),
+            );
+        }
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .gap(px(12.))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .id("dl-play-all")
+                                    .cursor_pointer()
+                                    .px(px(14.))
+                                    .py(px(7.))
+                                    .rounded(px(99.))
+                                    .bg(p.accent)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x04141F))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if !play_all.is_empty() {
+                                            this.play_tracks(play_all.clone(), 0, window, cx);
+                                        }
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::Play)
+                                            .size(px(13.))
+                                            .text_color(rgb(0x04141F)),
+                                    )
+                                    .child(format!("离线播放全部 ({})", offline_tracks.len())),
+                            )
+                            .when(!self.download_tasks.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .id("dl-clear-tasks")
+                                        .cursor_pointer()
+                                        .px(px(11.))
+                                        .py(px(6.))
+                                        .rounded(px(99.))
+                                        .bg(p.surface)
+                                        .border_1()
+                                        .border_color(p.hairline)
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_secondary)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.download_tasks.retain(|t| {
+                                                matches!(
+                                                    t.status,
+                                                    DownloadStatus::Queued
+                                                        | DownloadStatus::Resolving
+                                                        | DownloadStatus::Downloading
+                                                )
+                                            });
+                                            cx.notify();
+                                        }))
+                                        .child("清除历史任务"),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(p.text_tertiary)
+                                    .child("默认下载音质"),
+                            )
+                            .child(self.render_quality_picker(
+                                p,
+                                "dl-page",
+                                self.download_quality,
+                                false,
+                                cx,
+                            )),
+                    ),
+            )
+            .when(!self.download_tasks.is_empty(), |el| el.child(task_cards))
+            .child(if offline_tracks.is_empty() {
+                v_flex()
+                    .flex_1()
+                    .w_full()
+                    .rounded(px(18.))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.hairline)
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.))
+                    .child(Icon::new(IconName::Download).size(px(28.)).text_color(p.text_tertiary))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child("暂无离线下载歌曲"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(p.text_secondary)
+                            .child("在「搜索」或「发现」页面点击单曲下载或开启「多选下载」即可离线保存"),
+                    )
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .rounded(px(18.))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.hairline)
+                    .p(px(10.))
+                    .child(
+                        div()
+                            .id("dl-completed-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(completed_rows),
+                    )
+                    .into_any_element()
+            })
+            .into_any_element()
+    }
+}

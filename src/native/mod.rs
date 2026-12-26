@@ -3,6 +3,7 @@
 pub mod audio;
 pub mod karaoke;
 pub mod media;
+pub mod sandbox;
 
 use anyhow::{Result, bail};
 use std::path::PathBuf;
