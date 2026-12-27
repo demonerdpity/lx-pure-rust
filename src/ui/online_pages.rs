@@ -1192,7 +1192,7 @@ impl LxPureApp {
                                     .group(row_group.clone())
                                     .relative()
                                     .w_full()
-                                    .h(px(54.))
+                                    .h(px(58.))
                                     .px(px(10.))
                                     .py(px(4.))
                                     .rounded(px(11.))
@@ -1279,7 +1279,7 @@ impl LxPureApp {
                                     .child(
                                         div()
                                             .w(px(24.))
-                                            .h(px(40.))
+                                            .h(px(44.))
                                             .flex_shrink_0()
                                             .child(render_row_index(
                                                 p,
@@ -1289,7 +1289,37 @@ impl LxPureApp {
                                                 row_group.clone(),
                                             )),
                                     )
-                                    .child(render_cover_art(cover_local.as_deref(), 40., 8.))
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .flex_shrink_0()
+                                            .size(px(44.))
+                                            .rounded(px(9.))
+                                            .overflow_hidden()
+                                            .child(render_cover_art(
+                                                cover_local.as_deref(),
+                                                44.,
+                                                9.,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .inset_0()
+                                                    .bg(rgba(0x00000066))
+                                                    .opacity(0.)
+                                                    .group_hover(row_group.clone(), |s| {
+                                                        s.opacity(1.)
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(
+                                                        Icon::new(IconName::Play)
+                                                            .size(px(16.))
+                                                            .text_color(rgb(0xFFFFFF)),
+                                                    ),
+                                            ),
+                                    )
                                     .child(
                                         v_flex()
                                             .flex_1()
@@ -1309,7 +1339,7 @@ impl LxPureApp {
                                                             .overflow_hidden()
                                                             .whitespace_nowrap()
                                                             .truncate()
-                                                            .text_size(px(13.5))
+                                                            .text_size(px(14.))
                                                             .font_weight(FontWeight::SEMIBOLD)
                                                             .text_color(if is_current {
                                                                 p.accent
@@ -2073,16 +2103,11 @@ impl LxPureApp {
     // -----------------------------------------------------------------------
 
     fn render_discover_skeleton(p: LxPalette) -> AnyElement {
-        let mut grid = h_flex().flex_wrap().gap(px(12.));
+        let mut grid = h_flex().flex_wrap().gap(px(16.));
         for idx in 0..6u64 {
             grid = grid.child(
                 v_flex()
-                    .w(px(176.))
-                    .p(px(10.))
-                    .rounded(px(14.))
-                    .bg(p.surface)
-                    .border_1()
-                    .border_color(p.hairline)
+                    .w(px(168.))
                     .gap(px(8.))
                     .with_animation(
                         SharedString::from(format!("disc-skeleton-{idx}")),
@@ -2095,28 +2120,24 @@ impl LxPureApp {
                         },
                     )
                     .child(
-                        v_flex()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .size(px(154.))
-                                    .rounded(px(10.))
-                                    .bg(p.surface_elevated),
-                            )
-                            .child(
-                                div()
-                                    .w(px(110.))
-                                    .h(px(13.))
-                                    .rounded(px(6.))
-                                    .bg(p.surface_elevated),
-                            )
-                            .child(
-                                div()
-                                    .w(px(70.))
-                                    .h(px(10.))
-                                    .rounded(px(5.))
-                                    .bg(p.surface_elevated),
-                            ),
+                        div()
+                            .size(px(168.))
+                            .rounded(px(14.))
+                            .bg(p.surface_elevated),
+                    )
+                    .child(
+                        div()
+                            .w(px(128.))
+                            .h(px(13.))
+                            .rounded(px(6.))
+                            .bg(p.surface_elevated),
+                    )
+                    .child(
+                        div()
+                            .w(px(72.))
+                            .h(px(10.))
+                            .rounded(px(5.))
+                            .bg(p.surface_elevated),
                     ),
             );
         }
@@ -2146,23 +2167,24 @@ impl LxPureApp {
                 .child(
                     h_flex()
                         .w_full()
-                        .p(px(18.))
-                        .rounded(px(18.))
+                        .p(px(20.))
+                        .rounded(px(20.))
                         .bg(linear_gradient(
                             135.,
-                            linear_color_stop(p.accent_soft, 0.),
+                            linear_color_stop(
+                                p.ambient_wash.opacity(if p.is_dark { 0.40 } else { 0.22 }),
+                                0.,
+                            ),
                             linear_color_stop(p.surface, 1.),
                         ))
-                        .border_1()
-                        .border_color(p.accent_border)
                         .items_center()
-                        .gap(px(18.))
+                        .gap(px(20.))
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .rounded(px(14.))
-                                .shadow_md()
-                                .child(render_cover_art(detail_cover.as_deref(), 120., 14.)),
+                                .rounded(px(16.))
+                                .shadow_xl()
+                                .child(render_cover_art(detail_cover.as_deref(), 144., 16.)),
                         )
                         .child(
                             v_flex()
@@ -2214,7 +2236,12 @@ impl LxPureApp {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(18.))
+                                        .w_full()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .truncate()
+                                        .text_size(px(26.))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(p.text_primary)
                                         .child(detail.name.clone()),
@@ -2246,6 +2273,7 @@ impl LxPureApp {
                                         .py(px(7.))
                                         .rounded(px(99.))
                                         .bg(p.accent)
+                                        .shadow_md()
                                         .flex()
                                         .items_center()
                                         .gap(px(6.))
@@ -2356,44 +2384,95 @@ impl LxPureApp {
         }
 
         let boards = leaderboards(self.discover_source);
-        let mut board_strip = h_flex().flex_wrap().gap(px(8.));
-        for board in boards {
+        let board_gradients: [(u32, u32); 6] = [
+            (0x7C3AED, 0xEC4899),
+            (0x0284C7, 0x06B6D4),
+            (0xF97316, 0xE11D48),
+            (0x059669, 0x14B8A6),
+            (0x4F46E5, 0x8B5CF6),
+            (0xDB2777, 0xF59E0B),
+        ];
+        let mut board_strip = h_flex().flex_wrap().gap(px(12.));
+        for (idx, board) in boards.into_iter().enumerate() {
             let b_click = board.clone();
+            let (c1, c2) = board_gradients[idx % board_gradients.len()];
+            let watermark = match idx % 4 {
+                0 => IconName::Disc3,
+                1 => IconName::Sparkles,
+                2 => IconName::AudioLines,
+                _ => IconName::Music2,
+            };
+            let board_group = SharedString::from(format!("board-card-{}", board.id));
             board_strip = board_strip.child(
                 div()
                     .id(SharedString::from(format!("board-{}", board.id)))
+                    .group(board_group.clone())
+                    .relative()
+                    .w(px(210.))
+                    .h(px(92.))
+                    .rounded(px(16.))
+                    .overflow_hidden()
+                    .shadow_md()
                     .cursor_pointer()
-                    .px(px(14.))
-                    .py(px(9.))
-                    .rounded(px(12.))
-                    .bg(p.surface)
-                    .border_1()
-                    .border_color(p.hairline)
-                    .hover(move |s| s.border_color(p.accent_border).bg(p.surface_elevated))
+                    .active(|s| s.opacity(0.9))
+                    .bg(linear_gradient(
+                        135.,
+                        linear_color_stop(rgb(c1), 0.),
+                        linear_color_stop(rgb(c2), 1.),
+                    ))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_discover_leaderboard(b_click.clone(), cx);
                     }))
                     .child(
+                        div().absolute().right(px(8.)).bottom(px(2.)).child(
+                            Icon::new(watermark)
+                                .size(px(54.))
+                                .text_color(rgba(0xFFFFFF24)),
+                        ),
+                    )
+                    .child(
                         v_flex()
-                            .gap(px(2.))
+                            .relative()
+                            .p(px(14.))
+                            .gap(px(3.))
                             .child(
                                 div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0xFFFFFF))
                                     .child(board.name),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.))
-                                    .text_color(p.text_tertiary)
+                                    .text_size(px(11.5))
+                                    .text_color(rgba(0xFFFFFFCC))
                                     .child(board.subtitle),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .right(px(10.))
+                            .bottom(px(10.))
+                            .size(px(32.))
+                            .rounded(px(99.))
+                            .bg(rgb(0xFFFFFF))
+                            .shadow_md()
+                            .opacity(0.)
+                            .group_hover(board_group, |s| s.opacity(1.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(IconName::Play)
+                                    .size(px(14.))
+                                    .text_color(rgb(0x0F172A)),
                             ),
                     ),
             );
         }
 
-        let mut playlist_grid = h_flex().flex_wrap().gap(px(12.));
+        let mut playlist_grid = h_flex().flex_wrap().gap(px(16.));
         for pl in &self.discover_playlists {
             let pl_src = pl.source;
             let pl_id = pl.id.clone();
@@ -2408,14 +2487,8 @@ impl LxPureApp {
                 v_flex()
                     .id(SharedString::from(format!("hot-pl-{}-{}", pl.source.code(), pl.id)))
                     .group(pl_group.clone())
-                    .w(px(176.))
-                    .p(px(10.))
-                    .rounded(px(14.))
-                    .bg(p.surface)
-                    .border_1()
-                    .border_color(p.hairline)
+                    .w(px(168.))
                     .cursor_pointer()
-                    .hover(move |s| s.border_color(p.accent_border).bg(p.surface_elevated))
                     .active(|s| s.opacity(0.9))
                     .gap(px(8.))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -2424,30 +2497,33 @@ impl LxPureApp {
                     .child(
                         div()
                             .relative()
-                            .size(px(154.))
-                            .rounded(px(10.))
+                            .size(px(168.))
+                            .rounded(px(14.))
+                            .shadow_lg()
                             .overflow_hidden()
-                            .child(render_cover_art(cover.as_deref(), 154., 10.))
+                            .child(render_cover_art(cover.as_deref(), 168., 14.))
                             .when(!pl.play_count.is_empty(), |el| {
                                 el.child(
                                     h_flex()
                                         .absolute()
-                                        .top(px(6.))
-                                        .right(px(6.))
+                                        .top(px(8.))
+                                        .right(px(8.))
                                         .items_center()
                                         .gap(px(3.))
-                                        .px(px(6.))
-                                        .py(px(2.))
+                                        .px(px(7.))
+                                        .py(px(3.))
                                         .rounded(px(99.))
-                                        .bg(rgba(0x0000008A))
+                                        .bg(rgba(0x0F172A99))
+                                        .border_1()
+                                        .border_color(rgba(0xFFFFFF26))
                                         .child(
                                             Icon::new(IconName::Play)
-                                                .size(px(9.5))
+                                                .size(px(10.))
                                                 .text_color(rgb(0xFFFFFF)),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(10.))
+                                                .text_size(px(10.5))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(rgb(0xFFFFFF))
                                                 .child(pl.play_count.clone()),
@@ -2457,12 +2533,24 @@ impl LxPureApp {
                             .child(
                                 div()
                                     .absolute()
-                                    .bottom(px(8.))
-                                    .right(px(8.))
-                                    .size(px(34.))
+                                    .inset_0()
+                                    .bg(linear_gradient(
+                                        180.,
+                                        linear_color_stop(rgba(0x00000000), 0.),
+                                        linear_color_stop(rgba(0x00000099), 1.),
+                                    ))
+                                    .opacity(0.)
+                                    .group_hover(pl_group.clone(), |s| s.opacity(1.)),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .bottom(px(10.))
+                                    .right(px(10.))
+                                    .size(px(40.))
                                     .rounded(px(99.))
                                     .bg(p.accent)
-                                    .shadow_md()
+                                    .shadow_lg()
                                     .opacity(0.)
                                     .group_hover(pl_group, |s| s.opacity(1.))
                                     .flex()
@@ -2470,27 +2558,29 @@ impl LxPureApp {
                                     .justify_center()
                                     .child(
                                         Icon::new(IconName::Play)
-                                            .size(px(14.))
+                                            .size(px(16.))
                                             .text_color(p.accent_fg),
                                     ),
                             ),
                     )
                     .child(
                         div()
+                            .w_full()
                             .h(px(36.))
                             .overflow_hidden()
-                            .line_height(relative(1.3))
-                            .text_size(px(12.5))
+                            .line_height(relative(1.32))
+                            .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
                             .child(pl.name.clone()),
                     )
                     .child(
                         h_flex()
+                            .w_full()
                             .items_center()
                             .justify_between()
                             .gap(px(6.))
-                            .text_size(px(11.))
+                            .text_size(px(11.5))
                             .text_color(p.text_tertiary)
                             .child(
                                 div()

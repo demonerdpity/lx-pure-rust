@@ -3694,105 +3694,600 @@ impl LxPureApp {
             )
     }
 
-    fn render_stat_card(
-        p: LxPalette,
-        icon: IconName,
-        title: &'static str,
-        value: String,
-        detail: String,
-        cover: Option<String>,
-        dest: Option<Destination>,
+    /// Hero track for the library page: current playback first, then most
+    /// recent, then the first local track, paired with its playback queue.
+    fn library_hero_selection(&self) -> Option<(Track, Vec<Track>)> {
+        if let Some(track) = self.snapshot.current_track.clone() {
+            return Some((track, self.playback.queue().to_vec()));
+        }
+        if let Some(track) = self.library.recent.first().cloned() {
+            return Some((track, self.library.recent.clone()));
+        }
+        if let Some(track) = self.library.local_tracks.first().cloned() {
+            return Some((track, self.library.local_tracks.clone()));
+        }
+        None
+    }
+
+    fn start_hero_playback(
+        &mut self,
+        track: &Track,
+        queue: &[Track],
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let id = SharedString::from(format!("stat-{title}"));
-        let card_group = SharedString::from(format!("stat-card-{title}"));
-        let visual: AnyElement = if let Some(path) = cover {
+    ) {
+        let mut play_queue = queue.to_vec();
+        if play_queue.is_empty() {
+            play_queue.push(track.clone());
+        }
+        let idx = play_queue
+            .iter()
+            .position(|t| t.id == track.id)
+            .unwrap_or(0);
+        self.play_tracks(play_queue, idx, window, cx);
+    }
+
+    fn render_library_hero(
+        p: LxPalette,
+        hero: Option<(Track, Vec<Track>, Option<String>)>,
+        is_playing: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let card = h_flex()
+            .flex_1()
+            .min_w(px(280.))
+            .h(px(176.))
+            .rounded(px(20.))
+            .p(px(20.))
+            .overflow_hidden()
+            .relative()
+            .items_center()
+            .gap(px(14.))
+            .bg(linear_gradient(
+                135.,
+                linear_color_stop(
+                    p.ambient_wash.opacity(if p.is_dark { 0.45 } else { 0.25 }),
+                    0.,
+                ),
+                linear_color_stop(p.surface, 1.),
+            ))
+            .border_1()
+            .border_color(p.hairline_strong)
+            .shadow_lg();
+
+        let Some((track, queue, cover)) = hero else {
+            return card
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .size(px(128.))
+                        .rounded(px(16.))
+                        .shadow_xl()
+                        .bg(linear_gradient(
+                            135.,
+                            linear_color_stop(rgb(0x38BDF8), 0.),
+                            linear_color_stop(rgb(0x6366F1), 1.),
+                        ))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(IconName::Music2)
+                                .size(px(46.))
+                                .text_color(rgb(0xFFFFFF)),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(4.))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .px(px(10.))
+                                        .py(px(3.))
+                                        .rounded(px(99.))
+                                        .bg(p.accent_soft)
+                                        .child(
+                                            div()
+                                                .size(px(6.))
+                                                .rounded(px(99.))
+                                                .bg(p.accent),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.accent)
+                                                .child("轻雪音乐"),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .truncate()
+                                .text_size(px(22.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.text_primary)
+                                .child("开始你的轻雪音乐之旅"),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .truncate()
+                                .text_size(px(13.))
+                                .text_color(p.text_secondary)
+                                .child("导入本地文件夹，或在发现页收藏喜欢的歌曲"),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .mt(px(2.))
+                                .child(
+                                    div()
+                                        .id("lib-hero-empty-import")
+                                        .cursor_pointer()
+                                        .px(px(18.))
+                                        .py(px(8.))
+                                        .rounded(px(99.))
+                                        .bg(p.accent)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.accent_fg)
+                                        .hover(|s| s.opacity(0.9))
+                                        .active(|s| s.opacity(0.78))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pick_and_add_local_folder(cx);
+                                        }))
+                                        .child(
+                                            Icon::new(IconName::FolderPlus)
+                                                .size(px(12.))
+                                                .text_color(p.accent_fg),
+                                        )
+                                        .child("导入本地文件夹"),
+                                )
+                                .child(
+                                    div()
+                                        .id("lib-hero-empty-discover")
+                                        .cursor_pointer()
+                                        .px(px(12.))
+                                        .py(px(8.))
+                                        .rounded(px(99.))
+                                        .bg(p.surface_elevated)
+                                        .border_1()
+                                        .border_color(p.hairline)
+                                        .hover(move |s| {
+                                            s.bg(p.surface_hover)
+                                                .border_color(p.accent_border)
+                                        })
+                                        .active(|s| s.opacity(0.8))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.destination = Destination::Discover;
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            Icon::new(IconName::Compass)
+                                                .size(px(12.))
+                                                .text_color(p.accent),
+                                        )
+                                        .child("去发现好歌"),
+                                ),
+                        ),
+                )
+                .into_any_element();
+        };
+
+        let track_cover = track.clone();
+        let queue_cover = queue.clone();
+        let track_btn = track.clone();
+        let queue_btn = queue.clone();
+        let meta = if track.album.is_empty() {
+            track.artist.clone()
+        } else {
+            format!("{} · {}", track.artist, track.album)
+        };
+        let primary_label = if is_playing {
+            "进入沉浸播放"
+        } else {
+            "立即播放"
+        };
+
+        card.child(
+            div()
+                .id("lib-hero-cover")
+                .flex_shrink_0()
+                .rounded(px(16.))
+                .shadow_xl()
+                .cursor_pointer()
+                .active(|s| s.opacity(0.9))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if is_playing {
+                        this.full_player_open = true;
+                        cx.notify();
+                    } else {
+                        this.start_hero_playback(&track_cover, &queue_cover, window, cx);
+                    }
+                }))
+                .child(render_cover_art(cover.as_deref(), 128., 16.)),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(4.))
+                .child(
+                    h_flex().w_full().items_center().child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .px(px(10.))
+                            .py(px(3.))
+                            .rounded(px(99.))
+                            .bg(if is_playing {
+                                p.accent_soft
+                            } else {
+                                p.surface_elevated
+                            })
+                            .child(
+                                div()
+                                    .size(px(6.))
+                                    .rounded(px(99.))
+                                    .bg(if is_playing {
+                                        p.accent
+                                    } else {
+                                        p.text_tertiary
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if is_playing {
+                                        p.accent
+                                    } else {
+                                        p.text_secondary
+                                    })
+                                    .child(if is_playing { "正在播放" } else { "继续聆听" }),
+                            ),
+                    ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .truncate()
+                        .text_size(px(22.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(p.text_primary)
+                        .child(track.title.clone()),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .truncate()
+                        .text_size(px(13.))
+                        .text_color(p.text_secondary)
+                        .child(meta),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(6.))
+                        .mt(px(2.))
+                        .child(
+                            div()
+                                .id("lib-hero-primary")
+                                .cursor_pointer()
+                                .px(px(18.))
+                                .py(px(8.))
+                                .rounded(px(99.))
+                                .bg(p.accent)
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.accent_fg)
+                                .hover(|s| s.opacity(0.9))
+                                .active(|s| s.opacity(0.78))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if is_playing {
+                                        this.full_player_open = true;
+                                        cx.notify();
+                                    } else {
+                                        this.start_hero_playback(
+                                            &track_btn,
+                                            &queue_btn,
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }))
+                                .child(
+                                    Icon::new(if is_playing {
+                                        IconName::Maximize2
+                                    } else {
+                                        IconName::Play
+                                    })
+                                    .size(px(12.))
+                                    .text_color(p.accent_fg),
+                                )
+                                .child(primary_label),
+                        )
+                        .child(
+                            div()
+                                .id("lib-hero-import")
+                                .cursor_pointer()
+                                .px(px(10.))
+                                .py(px(8.))
+                                .rounded(px(99.))
+                                .bg(p.surface_elevated)
+                                .border_1()
+                                .border_color(p.hairline)
+                                .hover(move |s| {
+                                    s.bg(p.surface_hover).border_color(p.accent_border)
+                                })
+                                .active(|s| s.opacity(0.8))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pick_and_add_local_folder(cx);
+                                }))
+                                .child(
+                                    Icon::new(IconName::FolderPlus)
+                                        .size(px(12.))
+                                        .text_color(p.accent),
+                                )
+                                .child("导入本地文件夹"),
+                        ),
+                ),
+        )
+        .into_any_element()
+    }
+
+    fn render_library_quick_card(
+        p: LxPalette,
+        id: &'static str,
+        title: &'static str,
+        subtitle: String,
+        cover: Option<String>,
+        gradient: (u32, u32),
+        fallback_icon: IconName,
+        dest: Destination,
+        queue: Vec<Track>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let dest_nav = dest.clone();
+        let dest_play = dest;
+        let queue_play = queue;
+        let cover_el: AnyElement = if let Some(path) = cover {
             div()
                 .flex_shrink_0()
-                .rounded(px(10.))
-                .shadow_md()
-                .child(render_cover_art(Some(path.as_str()), 46., 10.))
+                .size(px(83.))
+                .overflow_hidden()
+                .child(
+                    img(PathBuf::from(path))
+                        .size(px(83.))
+                        .object_fit(ObjectFit::Cover),
+                )
                 .into_any_element()
         } else {
             div()
                 .flex_shrink_0()
-                .size(px(46.))
-                .rounded(px(10.))
-                .bg(p.accent_soft)
-                .border_1()
-                .border_color(p.accent_border)
+                .size(px(83.))
+                .bg(linear_gradient(
+                    135.,
+                    linear_color_stop(rgb(gradient.0), 0.),
+                    linear_color_stop(rgb(gradient.1), 1.),
+                ))
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(Icon::new(icon).size(px(20.)).text_color(p.accent))
+                .child(
+                    Icon::new(fallback_icon)
+                        .size(px(28.))
+                        .text_color(rgb(0xFFFFFF)),
+                )
                 .into_any_element()
         };
-        v_flex()
+
+        h_flex()
             .id(id)
-            .group(card_group.clone())
+            .relative()
+            .group(id)
             .flex_1()
-            .p(px(16.))
-            .rounded(px(16.))
+            .min_w_0()
+            .h(px(83.))
+            .items_center()
+            .rounded(px(14.))
             .bg(p.surface)
-            .border_1()
-            .border_color(p.hairline)
-            .when(dest.is_some(), |el| {
-                el.cursor_pointer()
-                    .hover(move |s| s.bg(p.surface_elevated).border_color(p.accent_border))
-                    .active(|s| s.opacity(0.86))
-            })
-            .when_some(dest, |el, target| {
-                el.on_click(cx.listener(move |this, _, _, cx| {
-                    this.destination = target.clone();
-                    cx.notify();
-                }))
-            })
-            .gap(px(10.))
+            .overflow_hidden()
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.surface_elevated))
+            .active(|s| s.opacity(0.92))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.destination = dest_nav.clone();
+                cx.notify();
+            }))
+            .child(cover_el)
             .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(12.))
+                    .gap(px(2.))
                     .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap(px(10.))
-                            .child(visual)
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .truncate()
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_secondary)
-                                    .child(title),
-                            ),
+                        div()
+                            .w_full()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .truncate()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child(title),
                     )
                     .child(
                         div()
+                            .w_full()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .truncate()
+                            .text_size(px(11.5))
                             .text_color(p.text_tertiary)
-                            .group_hover(card_group, move |s| s.text_color(p.accent))
-                            .child(Icon::new(IconName::ChevronRight).size(px(14.))),
+                            .child(subtitle),
                     ),
             )
             .child(
                 div()
-                    .text_size(px(22.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(p.text_primary)
-                    .child(value),
+                    .id(SharedString::from(format!("{id}-play")))
+                    .absolute()
+                    .right(px(10.))
+                    .top(px(25.5))
+                    .size(px(32.))
+                    .rounded(px(99.))
+                    .bg(p.accent)
+                    .shadow_md()
+                    .opacity(0.)
+                    .group_hover(id, |s| s.opacity(1.))
+                    .active(|s| s.opacity(0.8))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        if queue_play.is_empty() {
+                            this.destination = dest_play.clone();
+                            cx.notify();
+                        } else {
+                            this.play_tracks(queue_play.clone(), 0, window, cx);
+                        }
+                    }))
+                    .child(
+                        Icon::new(IconName::Play)
+                            .size(px(13.))
+                            .text_color(p.accent_fg),
+                    ),
             )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(p.text_tertiary)
-                    .child(detail),
-            )
+            .into_any_element()
+    }
+
+    fn render_library_quick_grid(&self, p: LxPalette, cx: &mut Context<Self>) -> AnyElement {
+        let favorites = self.library.favorites.clone();
+        let local_tracks = self.library.local_tracks.clone();
+        let download_tracks: Vec<Track> = self
+            .downloads
+            .iter()
+            .map(|record| record.track.clone())
+            .collect();
+        let favorites_cover = favorites
+            .first()
+            .and_then(|track| self.resolved_cover_for(track));
+        let local_cover = local_tracks
+            .first()
+            .and_then(|track| self.resolved_cover_for(track));
+        let downloads_cover = self
+            .downloads
+            .first()
+            .and_then(|record| self.resolved_cover_for(&record.track));
+
+        let first_row = h_flex()
+            .w_full()
+            .gap(px(10.))
+            .child(Self::render_library_quick_card(
+                p,
+                "lib-quick-favorites",
+                "我喜欢的",
+                format!("{} 首", favorites.len()),
+                favorites_cover,
+                (0xFB3B58, 0xE11D48),
+                IconName::Heart,
+                Destination::Favorites,
+                favorites,
+                cx,
+            ))
+            .child(Self::render_library_quick_card(
+                p,
+                "lib-quick-local",
+                "本地音乐",
+                format!("{} 首", local_tracks.len()),
+                local_cover,
+                (0x38BDF8, 0x2563EB),
+                IconName::FolderOpen,
+                Destination::LocalMusic,
+                local_tracks,
+                cx,
+            ));
+
+        let second_row = h_flex()
+            .w_full()
+            .gap(px(10.))
+            .child(Self::render_library_quick_card(
+                p,
+                "lib-quick-downloads",
+                "离线下载",
+                format!("{} 首", download_tracks.len()),
+                downloads_cover,
+                (0x10B981, 0x059669),
+                IconName::Download,
+                Destination::Downloads,
+                download_tracks,
+                cx,
+            ))
+            .child(Self::render_library_quick_card(
+                p,
+                "lib-quick-discover",
+                "发现好歌",
+                "榜单与热门歌单".to_string(),
+                None,
+                (0x8B5CF6, 0x06B6D4),
+                IconName::Compass,
+                Destination::Discover,
+                Vec::new(),
+                cx,
+            ));
+
+        v_flex()
+            .flex_1()
+            .min_w(px(280.))
+            .max_w(px(416.))
+            .gap(px(10.))
+            .child(first_row)
+            .child(second_row)
+            .into_any_element()
     }
 
     pub(crate) fn render_list_batch_bar(
@@ -4400,7 +4895,7 @@ impl LxPureApp {
                                                     .group(row_group.clone())
                                                     .relative()
                                                     .w_full()
-                                                    .h(px(54.))
+                                                    .h(px(58.))
                                                     .px(px(10.))
                                                     .py(px(4.))
                                                     .rounded(px(11.))
@@ -4496,7 +4991,7 @@ impl LxPureApp {
                                                     .child(
                                                         div()
                                                             .w(px(26.))
-                                                            .h(px(40.))
+                                                            .h(px(44.))
                                                             .flex_shrink_0()
                                                             .child(render_row_index(
                                                                 p,
@@ -4506,11 +5001,40 @@ impl LxPureApp {
                                                                 row_group.clone(),
                                                             )),
                                                     )
-                                                    .child(render_cover_art(
-                                                        cover_local.as_deref(),
-                                                        40.,
-                                                        8.,
-                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .relative()
+                                                            .flex_shrink_0()
+                                                            .size(px(44.))
+                                                            .rounded(px(9.))
+                                                            .overflow_hidden()
+                                                            .child(render_cover_art(
+                                                                cover_local.as_deref(),
+                                                                44.,
+                                                                9.,
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .absolute()
+                                                                    .inset_0()
+                                                                    .bg(rgba(0x00000066))
+                                                                    .opacity(0.)
+                                                                    .group_hover(
+                                                                        row_group.clone(),
+                                                                        |s| s.opacity(1.),
+                                                                    )
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .child(
+                                                                        Icon::new(IconName::Play)
+                                                                            .size(px(16.))
+                                                                            .text_color(rgb(
+                                                                                0xFFFFFF,
+                                                                            )),
+                                                                    ),
+                                                            ),
+                                                    )
                                                     .child(
                                                         v_flex()
                                                             .flex_1()
@@ -4529,7 +5053,7 @@ impl LxPureApp {
                                                                             .overflow_hidden()
                                                                             .whitespace_nowrap()
                                                                             .truncate()
-                                                                            .text_size(px(13.5))
+                                                                            .text_size(px(14.))
                                                                             .font_weight(
                                                                                 FontWeight::SEMIBOLD,
                                                                             )
@@ -4858,50 +5382,46 @@ impl LxPureApp {
                 for col in 0..2 {
                     let path = covers[row * 2 + col].clone();
                     let tile = img(PathBuf::from(path))
-                        .size(px(60.))
+                        .size(px(72.))
                         .object_fit(ObjectFit::Cover)
                         .when(row == 0 && col == 0, |el| el.rounded_tl(px(16.)))
                         .when(row == 0 && col == 1, |el| el.rounded_tr(px(16.)))
                         .when(row == 1 && col == 0, |el| el.rounded_bl(px(16.)))
                         .when(row == 1 && col == 1, |el| el.rounded_br(px(16.)));
-                    row_el = row_el.child(div().size(px(60.)).overflow_hidden().child(tile));
+                    row_el = row_el.child(div().size(px(72.)).overflow_hidden().child(tile));
                 }
                 rows = rows.child(row_el);
             }
             div()
                 .flex_shrink_0()
-                .size(px(120.))
+                .size(px(144.))
                 .rounded(px(16.))
                 .overflow_hidden()
-                .border_1()
-                .border_color(p.hairline)
-                .shadow_md()
+                .shadow_xl()
                 .child(rows)
                 .into_any_element()
         } else if let Some(first) = covers.first() {
             div()
                 .flex_shrink_0()
                 .rounded(px(16.))
-                .shadow_md()
-                .child(render_cover_art(Some(first.as_str()), 120., 16.))
+                .shadow_xl()
+                .child(render_cover_art(Some(first.as_str()), 144., 16.))
                 .into_any_element()
         } else {
             div()
                 .flex_shrink_0()
-                .size(px(120.))
+                .size(px(144.))
                 .rounded(px(16.))
                 .bg(linear_gradient(
                     135.,
                     linear_color_stop(rgba(0x38BDF838), 0.),
                     linear_color_stop(rgba(0x6366F148), 1.),
                 ))
-                .border_1()
-                .border_color(p.hairline)
-                .shadow_md()
+                .shadow_xl()
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(Icon::new(kind.icon()).size(px(46.)).text_color(p.accent))
+                .child(Icon::new(kind.icon()).size(px(54.)).text_color(p.accent))
                 .into_any_element()
         };
 
@@ -4934,7 +5454,17 @@ impl LxPureApp {
                 h_flex()
                     .w_full()
                     .items_center()
-                    .gap(px(18.))
+                    .gap(px(20.))
+                    .p(px(16.))
+                    .rounded(px(20.))
+                    .bg(linear_gradient(
+                        135.,
+                        linear_color_stop(
+                            p.ambient_wash.opacity(if p.is_dark { 0.40 } else { 0.22 }),
+                            0.,
+                        ),
+                        linear_color_stop(p.surface, 1.),
+                    ))
                     .child(cover_el)
                     .child(
                         v_flex()
@@ -4975,7 +5505,7 @@ impl LxPureApp {
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .truncate()
-                                    .text_size(px(24.))
+                                    .text_size(px(26.))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(p.text_primary)
                                     .child(title),
@@ -5367,7 +5897,8 @@ impl LxPureApp {
         let subtitle = self.destination.subtitle();
         let uses_collection_hero = matches!(
             self.destination,
-            Destination::Playlist(_)
+            Destination::Library
+                | Destination::Playlist(_)
                 | Destination::Favorites
                 | Destination::LocalMusic
                 | Destination::Recent
@@ -5429,99 +5960,166 @@ impl LxPureApp {
                 } else {
                     self.library.recent.iter().take(100).cloned().collect()
                 };
-                let local_cover = self
-                    .library
-                    .local_tracks
-                    .first()
-                    .and_then(|track| self.resolved_cover_for(track));
-                let fav_cover = self
-                    .library
-                    .favorites
-                    .first()
-                    .and_then(|track| self.resolved_cover_for(track));
-                let recent_cover = self
-                    .library
-                    .recent
-                    .first()
-                    .and_then(|track| self.resolved_cover_for(track));
                 let view = self.build_track_view(&full, "");
-                container = container
-                    .child(
-                        h_flex()
+                let hero = self.library_hero_selection().map(|(track, queue)| {
+                    let cover = self.resolved_cover_for(&track);
+                    (track, queue, cover)
+                });
+                let hero_playing = self.snapshot.is_playing
+                    && hero.as_ref().is_some_and(|(track, _, _)| {
+                        self.snapshot
+                            .current_track
+                            .as_ref()
+                            .is_some_and(|current| current.id == track.id)
+                    });
+
+                container = container.child(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .gap(px(14.))
+                        .child(Self::render_library_hero(p, hero, hero_playing, cx))
+                        .child(self.render_library_quick_grid(p, cx)),
+                );
+
+                if !self.library.playlists.is_empty() {
+                    let mut gallery = h_flex().w_full().gap(px(12.));
+                    for pl in self.library.playlists.iter().take(6) {
+                        let pl_id_nav = pl.id.clone();
+                        let pl_id_play = pl.id.clone();
+                        let pl_tracks_play = pl.tracks.clone();
+                        let pl_name = pl.name.clone();
+                        let pl_cover = pl
+                            .tracks
+                            .first()
+                            .and_then(|track| self.resolved_cover_for(track));
+                        let pl_group =
+                            SharedString::from(format!("lib-pl-group-{}", pl.id));
+                        let cover_el: AnyElement = if let Some(path) = pl_cover {
+                            render_cover_art(Some(path.as_str()), 108., 12.)
+                        } else {
+                            div()
+                                .size(px(108.))
+                                .rounded(px(12.))
+                                .bg(linear_gradient(
+                                    135.,
+                                    linear_color_stop(rgba(0x8B5CF640), 0.),
+                                    linear_color_stop(rgba(0x06B6D440), 1.),
+                                ))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    Icon::new(IconName::ListMusic)
+                                        .size(px(34.))
+                                        .text_color(p.accent),
+                                )
+                                .into_any_element()
+                        };
+                        gallery = gallery.child(
+                            v_flex()
+                                .id(SharedString::from(format!("lib-pl-{}", pl.id)))
+                                .group(pl_group.clone())
+                                .w(px(108.))
+                                .flex_shrink_0()
+                                .gap(px(6.))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.destination = Destination::Playlist(pl_id_nav.clone());
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .relative()
+                                        .size(px(108.))
+                                        .rounded(px(12.))
+                                        .shadow_md()
+                                        .child(cover_el)
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "lib-pl-play-{}",
+                                                    pl.id
+                                                )))
+                                                .absolute()
+                                                .right(px(6.))
+                                                .bottom(px(6.))
+                                                .size(px(30.))
+                                                .rounded(px(99.))
+                                                .bg(p.accent)
+                                                .shadow_md()
+                                                .opacity(0.)
+                                                .group_hover(pl_group, |s| s.opacity(1.))
+                                                .active(|s| s.opacity(0.8))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        if pl_tracks_play.is_empty() {
+                                                            this.destination = Destination::Playlist(
+                                                                pl_id_play.clone(),
+                                                            );
+                                                            cx.notify();
+                                                        } else {
+                                                            this.play_tracks(
+                                                                pl_tracks_play.clone(),
+                                                                0,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    },
+                                                ))
+                                                .child(
+                                                    Icon::new(IconName::Play)
+                                                        .size(px(13.))
+                                                        .text_color(p.accent_fg),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .truncate()
+                                        .child(pl_name),
+                                ),
+                        );
+                    }
+                    container = container.child(
+                        v_flex()
                             .w_full()
-                            .gap(px(12.))
-                            .child(Self::render_stat_card(
-                                p,
-                                IconName::FolderOpen,
-                                "本地音乐",
-                                format!("{} 首", self.library.local_tracks.len()),
-                                format!("{} 个已导入文件夹", self.library.local_folders.len()),
-                                local_cover,
-                                Some(Destination::LocalMusic),
-                                cx,
-                            ))
-                            .child(Self::render_stat_card(
-                                p,
-                                IconName::Heart,
-                                "我喜欢的",
-                                format!("{} 首", self.library.favorites.len()),
-                                "点击进入红心收藏列表".to_string(),
-                                fav_cover,
-                                Some(Destination::Favorites),
-                                cx,
-                            ))
-                            .child(Self::render_stat_card(
-                                p,
-                                IconName::ListMusic,
-                                "自建歌单",
-                                format!("{} 个", self.library.playlists.len()),
-                                format!("最近播放 {} 首", self.library.recent.len()),
-                                recent_cover,
-                                Some(Destination::Recent),
-                                cx,
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .justify_between()
+                            .gap(px(8.))
                             .child(
                                 div()
                                     .text_size(px(15.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_primary)
-                                    .child(if self.library.recent.is_empty() {
-                                        "本地曲库精选"
-                                    } else {
-                                        "最近播放"
-                                    }),
+                                    .child("我的歌单"),
                             )
-                            .child(
-                                div()
-                                    .id("lib-quick-import")
-                                    .cursor_pointer()
-                                    .px(px(12.))
-                                    .py(px(6.))
-                                    .rounded(px(99.))
-                                    .bg(p.accent_soft)
-                                    .border_1()
-                                    .border_color(p.accent_border)
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.accent)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.pick_and_add_local_folder(cx);
-                                    }))
-                                    .child(
-                                        Icon::new(IconName::FolderPlus)
-                                            .size(px(14.))
-                                            .text_color(p.accent),
-                                    )
-                                    .child("添加本地文件夹"),
-                            ),
+                            .child(gallery),
+                    );
+                }
+
+                container = container
+                    .child(
+                        h_flex().items_center().justify_between().child(
+                            div()
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_primary)
+                                .child(if self.library.recent.is_empty() {
+                                    "本地曲库精选"
+                                } else {
+                                    "最近播放"
+                                }),
+                        ),
                     )
                     .child(self.render_track_table(
                         p,
@@ -5529,7 +6127,7 @@ impl LxPureApp {
                         view,
                         None,
                         "还没有导入本地曲库",
-                        "点击右上角「添加本地文件夹」或前往「搜索 / 发现」开始聆听",
+                        "点击上方「导入本地文件夹」或前往「搜索 / 发现」开始聆听",
                         window,
                         cx,
                     ));
