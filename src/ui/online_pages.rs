@@ -3,7 +3,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
     rgba, uniform_list,
 };
-use gpui_component::{Icon, h_flex, input::Input, v_flex};
+use gpui_component::{Icon, h_flex, input::Input, tooltip::Tooltip, v_flex};
 use gpui_kit_assets::IconName;
 use std::collections::HashSet;
 use std::path::Path;
@@ -22,7 +22,7 @@ use crate::core::sources::{
 };
 use crate::native::media::NativeMediaApi;
 use crate::ui::player_full::render_cover_art;
-use crate::ui::shell::{ConfirmAction, Destination, LxPureApp};
+use crate::ui::shell::{ConfirmAction, Destination, LxPureApp, render_row_index};
 use crate::ui::theme::LxPalette;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -866,6 +866,9 @@ impl LxPureApp {
                     } else {
                         p.text_secondary
                     })
+                    .when(!active, |el| el.hover(move |s| s.bg(p.surface_hover)))
+                    .when(active, |el| el.hover(move |s| s.opacity(0.9)))
+                    .active(move |s| s.opacity(0.78))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if for_playback {
                             this.library.preferred_quality = q;
@@ -1136,6 +1139,7 @@ impl LxPureApp {
                             .current_track
                             .as_ref()
                             .map(|t| t.id.as_str());
+                        let is_playing = this.snapshot.is_playing;
                         let preferred_dl = this.download_quality;
                         let multi_mode = this.multi_select_mode;
                         let mut out = Vec::with_capacity(end - start);
@@ -1156,25 +1160,45 @@ impl LxPureApp {
                             let track_for_more = track.clone();
                             let tid_toggle = track.id.clone();
                             let alt_count = track.alternates.len();
+                            let row_group = SharedString::from(format!(
+                                "{prefix}-online-row-group-{idx}"
+                            ));
 
                             out.push(
                                 h_flex()
                                     .id(SharedString::from(format!("{prefix}-row-{idx}")))
+                                    .group(row_group.clone())
+                                    .relative()
                                     .w_full()
-                                    .h(px(60.))
+                                    .h(px(54.))
                                     .px(px(10.))
                                     .py(px(4.))
                                     .rounded(px(11.))
                                     .cursor_pointer()
                                     .items_center()
                                     .gap(px(10.))
-                                    .when(is_current || is_selected, |el| {
+                                    .when(is_selected, |el| {
                                         el.bg(p.accent_soft)
                                             .border_1()
                                             .border_color(p.accent_border)
                                     })
+                                    .when(is_current && !is_selected, |el| {
+                                        el.bg(p.surface_elevated)
+                                    })
                                     .when(!is_current && !is_selected, |el| {
                                         el.hover(move |s| s.bg(p.surface_hover))
+                                    })
+                                    .when(is_current && !is_selected, |el| {
+                                        el.child(
+                                            div()
+                                                .absolute()
+                                                .left(px(0.))
+                                                .top(px(10.))
+                                                .bottom(px(10.))
+                                                .w(px(3.))
+                                                .rounded(px(99.))
+                                                .bg(p.accent),
+                                        )
                                     })
                                     .on_mouse_down(
                                         MouseButton::Right,
@@ -1233,16 +1257,17 @@ impl LxPureApp {
                                     .child(
                                         div()
                                             .w(px(24.))
+                                            .h(px(40.))
                                             .flex_shrink_0()
-                                            .text_size(px(11.5))
-                                            .text_color(if is_current {
-                                                p.accent
-                                            } else {
-                                                p.text_tertiary
-                                            })
-                                            .child(format!("{:02}", idx + 1)),
+                                            .child(render_row_index(
+                                                p,
+                                                idx,
+                                                is_current,
+                                                is_playing,
+                                                row_group.clone(),
+                                            )),
                                     )
-                                    .child(render_cover_art(cover_local.as_deref(), 42., 8.))
+                                    .child(render_cover_art(cover_local.as_deref(), 40., 8.))
                                     .child(
                                         v_flex()
                                             .flex_1()
@@ -1348,7 +1373,13 @@ impl LxPureApp {
                                                     .cursor_pointer()
                                                     .size(px(28.))
                                                     .rounded(px(99.))
+                                                    .opacity(0.)
+                                                    .group_hover(row_group.clone(), |s| s.opacity(1.))
                                                     .hover(move |s| s.bg(p.surface_elevated))
+                                                    .active(move |s| s.opacity(0.7))
+                                                    .tooltip(|window, cx| {
+                                                        Tooltip::new("下载").build(window, cx)
+                                                    })
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
@@ -1385,7 +1416,19 @@ impl LxPureApp {
                                                     .cursor_pointer()
                                                     .size(px(28.))
                                                     .rounded(px(99.))
+                                                    .when(!is_fav, |el| {
+                                                        el.opacity(0.)
+                                                            .group_hover(
+                                                                row_group.clone(),
+                                                                |s| s.opacity(1.),
+                                                            )
+                                                    })
                                                     .hover(move |s| s.bg(p.surface_elevated))
+                                                    .active(move |s| s.opacity(0.7))
+                                                    .tooltip(|window, cx| {
+                                                        Tooltip::new("收藏 / 取消收藏")
+                                                            .build(window, cx)
+                                                    })
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
@@ -1416,7 +1459,13 @@ impl LxPureApp {
                                                     .cursor_pointer()
                                                     .size(px(28.))
                                                     .rounded(px(99.))
+                                                    .opacity(0.)
+                                                    .group_hover(row_group.clone(), |s| s.opacity(1.))
                                                     .hover(move |s| s.bg(p.surface_elevated))
+                                                    .active(move |s| s.opacity(0.7))
+                                                    .tooltip(|window, cx| {
+                                                        Tooltip::new("加入歌单").build(window, cx)
+                                                    })
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
@@ -1443,7 +1492,13 @@ impl LxPureApp {
                                                     .cursor_pointer()
                                                     .size(px(28.))
                                                     .rounded(px(99.))
+                                                    .opacity(0.)
+                                                    .group_hover(row_group, |s| s.opacity(1.))
                                                     .hover(move |s| s.bg(p.surface_elevated))
+                                                    .active(move |s| s.opacity(0.7))
+                                                    .tooltip(|window, cx| {
+                                                        Tooltip::new("更多操作").build(window, cx)
+                                                    })
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
@@ -1638,6 +1693,8 @@ impl LxPureApp {
                                             } else {
                                                 p.text_secondary
                                             })
+                                            .hover(move |s| s.opacity(0.88))
+                                            .active(move |s| s.opacity(0.75))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if let Some(slot) = this
                                                     .sources
@@ -1663,6 +1720,8 @@ impl LxPureApp {
                                             .border_color(p.hairline)
                                             .text_size(px(11.5))
                                             .text_color(p.text_primary)
+                                            .hover(move |s| s.bg(p.surface_hover))
+                                            .active(move |s| s.opacity(0.78))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.verify_source_by_id(sid_verify.clone(), cx);
                                             }))
@@ -1684,6 +1743,8 @@ impl LxPureApp {
                                                 .border_color(p.hairline)
                                                 .text_size(px(11.5))
                                                 .text_color(p.text_secondary)
+                                                .hover(move |s| s.bg(p.surface_hover))
+                                                .active(move |s| s.opacity(0.78))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.refresh_source_by_id(
                                                         sid_refresh.clone(),
@@ -1906,6 +1967,9 @@ impl LxPureApp {
                         FontWeight::MEDIUM
                     })
                     .text_color(if active { p.accent } else { p.text_secondary })
+                    .when(!active, |el| el.hover(move |s| s.bg(p.surface_hover)))
+                    .when(active, |el| el.hover(move |s| s.opacity(0.9)))
+                    .active(move |s| s.opacity(0.78))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.search_scope = scope;
                         if !this.search_input.read(cx).value().trim().is_empty() {
@@ -1942,6 +2006,8 @@ impl LxPureApp {
                             .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.accent_fg)
+                            .hover(|s| s.opacity(0.88))
+                            .active(|s| s.opacity(0.75))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.run_online_search(cx);
                             }))
@@ -2037,6 +2103,8 @@ impl LxPureApp {
                                                 .gap(px(4.))
                                                 .text_size(px(11.5))
                                                 .text_color(p.text_secondary)
+                                                .hover(move |s| s.bg(p.surface_hover))
+                                                .active(move |s| s.opacity(0.78))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.discover_detail = None;
                                                     this.multi_select_mode = false;
@@ -2190,6 +2258,9 @@ impl LxPureApp {
                         FontWeight::MEDIUM
                     })
                     .text_color(if active { p.accent } else { p.text_secondary })
+                    .when(!active, |el| el.hover(move |s| s.bg(p.surface_hover)))
+                    .when(active, |el| el.hover(move |s| s.opacity(0.9)))
+                    .active(move |s| s.opacity(0.78))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.load_discover_overview(src, cx);
                     }))
@@ -2277,9 +2348,18 @@ impl LxPureApp {
                             .text_size(px(11.))
                             .text_color(p.text_tertiary)
                             .child(if pl.play_count.is_empty() {
-                                pl.creator.clone()
+                                div().child(pl.creator.clone()).into_any_element()
                             } else {
-                                format!("▶ {}", pl.play_count)
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(3.))
+                                    .child(
+                                        Icon::new(IconName::Play)
+                                            .size(px(10.5))
+                                            .text_color(p.text_tertiary),
+                                    )
+                                    .child(pl.play_count.clone())
+                                    .into_any_element()
                             })
                             .when(pl.track_count > 0, |el| {
                                 el.child(format!("{} 首", pl.track_count))

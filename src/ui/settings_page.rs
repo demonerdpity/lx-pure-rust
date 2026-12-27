@@ -1076,11 +1076,18 @@ impl LxPureApp {
                             ),
                     )
                     .child(
-                        div()
+                        h_flex()
+                            .items_center()
+                            .gap(px(3.))
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.accent)
-                            .child("管理 →"),
+                            .child("管理")
+                            .child(
+                                Icon::new(IconName::ChevronRight)
+                                    .size(px(13.))
+                                    .text_color(p.accent),
+                            ),
                     ),
             )
             // 2. Playback & Quality
@@ -1105,6 +1112,7 @@ impl LxPureApp {
                         h_flex()
                             .id("set-toggle-fallback")
                             .cursor_pointer()
+                            .hover(move |s| s.bg(p.surface_hover))
                             .items_center()
                             .justify_between()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1136,6 +1144,7 @@ impl LxPureApp {
                         h_flex()
                             .id("set-toggle-no-autoplay")
                             .cursor_pointer()
+                            .hover(move |s| s.bg(p.surface_hover))
                             .items_center()
                             .justify_between()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1178,6 +1187,7 @@ impl LxPureApp {
                         h_flex()
                             .id("set-toggle-theme")
                             .cursor_pointer()
+                            .hover(move |s| s.bg(p.surface_hover))
                             .items_center()
                             .justify_between()
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1206,6 +1216,7 @@ impl LxPureApp {
                         h_flex()
                             .id("set-toggle-ambient")
                             .cursor_pointer()
+                            .hover(move |s| s.bg(p.surface_hover))
                             .items_center()
                             .justify_between()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1236,6 +1247,7 @@ impl LxPureApp {
                         h_flex()
                             .id("set-toggle-trans")
                             .cursor_pointer()
+                            .hover(move |s| s.bg(p.surface_hover))
                             .items_center()
                             .justify_between()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1270,6 +1282,7 @@ impl LxPureApp {
                         h_flex()
                             .id("set-toggle-desktop-lyrics")
                             .cursor_pointer()
+                            .hover(move |s| s.bg(p.surface_hover))
                             .items_center()
                             .justify_between()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1301,6 +1314,7 @@ impl LxPureApp {
                         h_flex()
                             .id("set-toggle-desktop-lyrics-lock")
                             .cursor_pointer()
+                            .hover(move |s| s.bg(p.surface_hover))
                             .items_center()
                             .justify_between()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1345,6 +1359,7 @@ impl LxPureApp {
                         h_flex()
                             .id("set-toggle-tray")
                             .cursor_pointer()
+                            .hover(move |s| s.bg(p.surface_hover))
                             .items_center()
                             .justify_between()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1731,6 +1746,7 @@ impl LxPureApp {
                         h_flex()
                             .id("set-toggle-local-ai")
                             .cursor_pointer()
+                            .hover(move |s| s.bg(p.surface_hover))
                             .items_center()
                             .justify_between()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1840,6 +1856,7 @@ impl LxPureApp {
                         h_flex()
                             .id("set-toggle-gpu")
                             .cursor_pointer()
+                            .hover(move |s| s.bg(p.surface_hover))
                             .items_center()
                             .justify_between()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1870,6 +1887,7 @@ impl LxPureApp {
                         h_flex()
                             .id("set-toggle-auto-upload")
                             .cursor_pointer()
+                            .hover(move |s| s.bg(p.surface_hover))
                             .items_center()
                             .justify_between()
                             .on_click(cx.listener(|this, _, _, cx| {

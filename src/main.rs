@@ -7,6 +7,7 @@ mod ui;
 use gpui::{AppContext, Bounds, WindowBounds, WindowOptions, px, size};
 use gpui_component::{Root, Theme, ThemeMode, TitleBar};
 use ui::shell::LxPureApp;
+use ui::theme::{LxPalette, sync_gpui_theme};
 
 fn main() {
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "--smoke-local-onnx") {
@@ -27,6 +28,7 @@ fn main() {
     app.run(|cx| {
         gpui_component::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
+        sync_gpui_theme(LxPalette::dark(), cx);
 
         let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
         let mut titlebar = TitleBar::title_bar_options();

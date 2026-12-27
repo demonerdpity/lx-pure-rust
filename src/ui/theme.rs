@@ -1,4 +1,43 @@
 use gpui::{Hsla, rgb, rgba};
+use gpui_component::Theme;
+
+/// Keep `gpui_component` widgets (Slider, Input, Tooltip, ...) visually aligned
+/// with the app's own `LxPalette`.
+pub fn sync_gpui_theme(p: LxPalette, cx: &mut gpui::App) {
+    Theme::update(cx, |theme| {
+        let colors = &mut theme.colors;
+        colors.background = p.background;
+        colors.foreground = p.text_primary;
+        colors.primary = p.accent;
+        colors.primary_foreground = p.accent_fg;
+        colors.primary_hover = p.accent;
+        colors.primary_active = p.accent;
+        colors.accent = p.accent_soft;
+        colors.accent_foreground = p.accent;
+        colors.secondary = p.surface_elevated;
+        colors.secondary_foreground = p.text_primary;
+        colors.secondary_hover = p.surface_hover;
+        colors.muted = p.surface;
+        colors.muted_foreground = p.text_secondary;
+        colors.border = p.hairline_strong;
+        colors.input = p.hairline_strong;
+        colors.ring = p.accent;
+        colors.popover = p.surface_elevated;
+        colors.popover_foreground = p.text_primary;
+        colors.slider_bar = p.accent;
+        colors.slider_thumb = rgb(0xFFFFFF).into();
+        colors.scrollbar = p.background;
+        colors.scrollbar_thumb = p.hairline_strong;
+        colors.scrollbar_thumb_hover = p.text_tertiary;
+        colors.sidebar = p.sidebar;
+        colors.sidebar_border = p.hairline;
+        colors.danger = p.danger;
+        colors.success = p.success;
+        colors.warning = p.warning;
+        colors.selection = p.accent_soft;
+        colors.caret = p.accent;
+    });
+}
 
 /// Curated Apple-Music-inspired Obsidian Dark / Crisp Snow Light palette,
 /// matching and refining the original `LxPurePalette` design tokens.

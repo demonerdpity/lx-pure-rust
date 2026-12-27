@@ -1,16 +1,17 @@
 use gpui::{
-    AnyElement, App, AppContext, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight,
-    ImageCache, ImageCacheError, ImageCacheItem, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, ObjectFit, ParentElement, Render, RenderImage, Resource, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, Subscription, UniformListScrollHandle, Window,
-    WindowControlArea, div, image_cache, img, linear_color_stop, linear_gradient,
-    prelude::FluentBuilder as _, px, rgb, rgba, uniform_list,
+    Animation, AnimationExt, AnyElement, App, AppContext, ClickEvent, Context, Entity, FocusHandle,
+    Focusable, FontWeight, ImageCache, ImageCacheError, ImageCacheItem, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement, Render, RenderImage,
+    Resource, SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription,
+    UniformListScrollHandle, Window, WindowControlArea, div, image_cache, img, linear_color_stop,
+    linear_gradient, prelude::FluentBuilder as _, px, rgb, rgba, uniform_list,
 };
 use std::cmp::Ordering;
 use gpui_component::{
     Icon, Theme, ThemeMode, h_flex,
     input::{Input, InputEvent, InputState},
     slider::{Slider, SliderEvent, SliderState},
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit_assets::IconName;
@@ -50,9 +51,89 @@ use crate::native::win_host::{
 use crate::ui::karaoke_ui::KaraokeRoomState;
 use crate::ui::online_pages::SearchScope;
 use crate::ui::player_full::{play_mode_icon, render_cover_art, render_full_player};
-use crate::ui::theme::LxPalette;
+use crate::ui::theme::{LxPalette, sync_gpui_theme};
 
 const MAX_GPU_CACHED_IMAGES: usize = 72;
+
+/// Index cell content shared by local/playlist and online song rows:
+/// - current & playing: 3 animated equalizer bars
+/// - current & paused: accent play icon
+/// - otherwise: 01-style index that swaps to a play icon on row hover
+pub(crate) fn render_row_index(
+    p: LxPalette,
+    idx: usize,
+    is_current: bool,
+    is_playing: bool,
+    row_group: SharedString,
+) -> AnyElement {
+    if is_current && is_playing {
+        let mut bars = h_flex().h(px(14.)).items_end().justify_center().gap(px(2.));
+        for bar_idx in 0..3u64 {
+            let phase = bar_idx as f32 * 2.1;
+            bars = bars.child(
+                div()
+                    .w(px(2.5))
+                    .h(px(4.))
+                    .rounded(px(99.))
+                    .bg(p.accent)
+                    .with_animation(
+                        SharedString::from(format!("eq-{row_group}-{bar_idx}")),
+                        Animation::new(Duration::from_millis(900))
+                            .repeat()
+                            .with_max_fps(20.),
+                        move |el, progress| {
+                            let wave = ((progress * std::f32::consts::TAU) + phase).sin().abs();
+                            el.h(px(4. + wave * 9.))
+                        },
+                    ),
+            );
+        }
+        return div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(bars)
+            .into_any_element();
+    }
+    if is_current {
+        return div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(Icon::new(IconName::Play).size(px(12.)).text_color(p.accent))
+            .into_any_element();
+    }
+    div()
+        .relative()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(p.text_tertiary)
+                .group_hover(row_group.clone(), |s| s.opacity(0.))
+                .child(format!("{:02}", idx + 1)),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(0.))
+                .bottom(px(0.))
+                .left(px(0.))
+                .right(px(0.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .opacity(0.)
+                .group_hover(row_group, |s| s.opacity(1.))
+                .child(Icon::new(IconName::Play).size(px(12.)).text_color(p.accent)),
+        )
+        .into_any_element()
+}
 
 /// Bounded LRU GPU image cache so scrolling large playlists never leaks RAM/VRAM.
 pub struct BoundedImageCache {
@@ -516,6 +597,14 @@ impl LxPureApp {
                 ThemeMode::Light
             },
             Some(window),
+            cx,
+        );
+        sync_gpui_theme(
+            if library.is_dark {
+                LxPalette::dark()
+            } else {
+                LxPalette::light()
+            },
             cx,
         );
         if let (Some(hwnd), Ok(api)) = (find_window_by_title("轻雪音乐"), NativeMediaApi::global()) {
@@ -2408,6 +2497,14 @@ impl LxPureApp {
             Some(window),
             cx,
         );
+        sync_gpui_theme(
+            if self.library.is_dark {
+                LxPalette::dark()
+            } else {
+                LxPalette::light()
+            },
+            cx,
+        );
         if let (Some(hwnd), Ok(api)) = (find_window_by_title("轻雪音乐"), NativeMediaApi::global()) {
             api.set_window_chrome(hwnd, self.library.is_dark, true);
         }
@@ -2591,6 +2688,10 @@ impl LxPureApp {
                             .mr(px(4.))
                             .rounded(px(7.))
                             .hover(move |s| s.bg(p.surface_hover))
+                            .active(move |s| s.bg(p.surface_elevated))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("切换浅色 / 深色主题").build(window, cx)
+                            })
                             .flex()
                             .items_center()
                             .justify_center()
@@ -2615,6 +2716,8 @@ impl LxPureApp {
                             .window_control_area(WindowControlArea::Min)
                             .cursor_pointer()
                             .hover(move |s| s.bg(p.surface_hover))
+                            .active(move |s| s.bg(p.surface_elevated))
+                            .tooltip(|window, cx| Tooltip::new("最小化").build(window, cx))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -2628,6 +2731,11 @@ impl LxPureApp {
                             .window_control_area(WindowControlArea::Max)
                             .cursor_pointer()
                             .hover(move |s| s.bg(p.surface_hover))
+                            .active(move |s| s.bg(p.surface_elevated))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(if is_max { "还原窗口" } else { "最大化" })
+                                    .build(window, cx)
+                            })
                             .flex()
                             .items_center()
                             .justify_center()
@@ -2640,15 +2748,23 @@ impl LxPureApp {
                     .child(
                         div()
                             .id("main-win-close")
+                            .group("win-close")
                             .w(px(42.))
                             .h_full()
                             .window_control_area(WindowControlArea::Close)
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(0xE11D48)))
+                            .active(|s| s.bg(rgb(0xBE123C)))
+                            .tooltip(|window, cx| Tooltip::new("关闭").build(window, cx))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(Icon::new(IconName::X).size(px(13.)).text_color(p.text_secondary)),
+                            .child(
+                                div()
+                                    .text_color(p.text_secondary)
+                                    .group_hover("win-close", |s| s.text_color(rgb(0xFFFFFF)))
+                                    .child(Icon::new(IconName::X).size(px(13.))),
+                            ),
                     ),
             )
     }
@@ -2794,9 +2910,11 @@ impl LxPureApp {
             let pl_id_ctx = pl.id.clone();
             let pl_name_ctx = pl.name.clone();
             let pl_count = pl.tracks.len();
+            let pl_group = SharedString::from(format!("sidebar-pl-{}", pl.id));
             playlist_rows = playlist_rows.child(
                 h_flex()
                     .id(SharedString::from(format!("nav-pl-{}", pl.id)))
+                    .group(pl_group.clone())
                     .w_full()
                     .h(px(34.))
                     .px(px(10.))
@@ -2879,7 +2997,11 @@ impl LxPureApp {
                             .cursor_pointer()
                             .size(px(20.))
                             .rounded(px(6.))
+                            .opacity(0.)
+                            .group_hover(pl_group, |s| s.opacity(1.))
                             .hover(move |s| s.bg(rgba(0xE11D4822)))
+                            .active(move |s| s.bg(rgba(0xE11D4844)))
+                            .tooltip(|window, cx| Tooltip::new("删除歌单").build(window, cx))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -2945,6 +3067,8 @@ impl LxPureApp {
                                     .size(px(22.))
                                     .rounded(px(6.))
                                     .hover(move |s| s.bg(p.surface_hover))
+                                    .active(move |s| s.bg(p.surface_elevated))
+                                    .tooltip(|window, cx| Tooltip::new("新建歌单").build(window, cx))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -2997,6 +3121,8 @@ impl LxPureApp {
                                                 .text_size(px(11.5))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(p.accent_fg)
+                                                .hover(|s| s.opacity(0.88))
+                                                .active(|s| s.opacity(0.75))
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.confirm_create_playlist(window, cx);
                                                 }))
@@ -3512,23 +3638,25 @@ impl LxPureApp {
                             }))
                             .child("标题")
                             .when(sort_key == TrackSortKey::Title, |el| {
-                                el.child(if sort_desc { "↓" } else { "↑" })
+                                el.child(
+                                    Icon::new(if sort_desc {
+                                        IconName::ArrowDown
+                                    } else {
+                                        IconName::ArrowUp
+                                    })
+                                    .size(px(11.))
+                                    .text_color(p.accent),
+                                )
                             }),
                     )
                     .child(
                         div()
                             .id(SharedString::from(format!("{prefix}-sort-artist")))
                             .cursor_pointer()
-                            .px(px(6.))
-                            .py(px(1.))
-                            .rounded(px(99.))
-                            .bg(if sort_key == TrackSortKey::Artist {
-                                p.accent_soft
-                            } else {
-                                p.surface_elevated
-                            })
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::MEDIUM)
+                            .flex()
+                            .items_center()
+                            .gap(px(3.))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if sort_key == TrackSortKey::Artist {
                                 p.accent
                             } else {
@@ -3538,10 +3666,17 @@ impl LxPureApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.cycle_track_sort(TrackSortKey::Artist, cx);
                             }))
-                            .child(if sort_key == TrackSortKey::Artist {
-                                if sort_desc { "歌手 ↓" } else { "歌手 ↑" }
-                            } else {
-                                "歌手"
+                            .child("歌手")
+                            .when(sort_key == TrackSortKey::Artist, |el| {
+                                el.child(
+                                    Icon::new(if sort_desc {
+                                        IconName::ArrowDown
+                                    } else {
+                                        IconName::ArrowUp
+                                    })
+                                    .size(px(11.))
+                                    .text_color(p.accent),
+                                )
                             }),
                     ),
             )
@@ -3564,11 +3699,11 @@ impl LxPureApp {
                         div()
                             .id(SharedString::from(format!("{prefix}-sort-duration")))
                             .cursor_pointer()
-                            .w(px(46.))
+                            .w(px(42.))
                             .flex()
                             .items_center()
                             .justify_end()
-                            .gap(px(2.))
+                            .gap(px(3.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if sort_key == TrackSortKey::Duration {
                                 p.accent
@@ -3581,7 +3716,15 @@ impl LxPureApp {
                             }))
                             .child("时长")
                             .when(sort_key == TrackSortKey::Duration, |el| {
-                                el.child(if sort_desc { "↓" } else { "↑" })
+                                el.child(
+                                    Icon::new(if sort_desc {
+                                        IconName::ArrowDown
+                                    } else {
+                                        IconName::ArrowUp
+                                    })
+                                    .size(px(11.))
+                                    .text_color(p.accent),
+                                )
                             }),
                     )
                     .child(div().w(px(action_slots_width))),
@@ -3637,6 +3780,7 @@ impl LxPureApp {
                                             .current_track
                                             .as_ref()
                                             .map(|t| t.id.as_str());
+                                        let is_playing = this.snapshot.is_playing;
                                         let multi_mode = this.multi_select_mode;
                                         let mut out = Vec::with_capacity(end - start);
 
@@ -3665,27 +3809,47 @@ impl LxPureApp {
                                             let more_pl_id = playlist_id_for_remove.clone();
                                             let track_id_rm = track.id.clone();
                                             let track_title_rm = track.title.clone();
+                                            let row_group = SharedString::from(format!(
+                                                "{prefix}-row-group-{idx}"
+                                            ));
 
                                             out.push(
                                                 h_flex()
                                                     .id(SharedString::from(format!(
                                                         "{prefix}-row-{idx}"
                                                     )))
+                                                    .group(row_group.clone())
+                                                    .relative()
                                                     .w_full()
-                                                    .h(px(60.))
+                                                    .h(px(54.))
                                                     .px(px(10.))
                                                     .py(px(4.))
                                                     .rounded(px(11.))
                                                     .cursor_pointer()
                                                     .items_center()
                                                     .gap(px(10.))
-                                                    .when(is_current || is_selected, |el| {
+                                                    .when(is_selected, |el| {
                                                         el.bg(p.accent_soft)
                                                             .border_1()
                                                             .border_color(p.accent_border)
                                                     })
+                                                    .when(is_current && !is_selected, |el| {
+                                                        el.bg(p.surface_elevated)
+                                                    })
                                                     .when(!is_current && !is_selected, |el| {
                                                         el.hover(move |s| s.bg(p.surface_hover))
+                                                    })
+                                                    .when(is_current && !is_selected, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .absolute()
+                                                                .left(px(0.))
+                                                                .top(px(10.))
+                                                                .bottom(px(10.))
+                                                                .w(px(3.))
+                                                                .rounded(px(99.))
+                                                                .bg(p.accent),
+                                                        )
                                                     })
                                                     .on_mouse_down(
                                                         MouseButton::Right,
@@ -3753,23 +3917,19 @@ impl LxPureApp {
                                                     .child(
                                                         div()
                                                             .w(px(26.))
+                                                            .h(px(40.))
                                                             .flex_shrink_0()
-                                                            .text_size(px(11.5))
-                                                            .font_weight(if is_current {
-                                                                FontWeight::BOLD
-                                                            } else {
-                                                                FontWeight::NORMAL
-                                                            })
-                                                            .text_color(if is_current {
-                                                                p.accent
-                                                            } else {
-                                                                p.text_tertiary
-                                                            })
-                                                            .child(format!("{:02}", idx + 1)),
+                                                            .child(render_row_index(
+                                                                p,
+                                                                idx,
+                                                                is_current,
+                                                                is_playing,
+                                                                row_group.clone(),
+                                                            )),
                                                     )
                                                     .child(render_cover_art(
                                                         cover_local.as_deref(),
-                                                        42.,
+                                                        40.,
                                                         8.,
                                                     ))
                                                     .child(
@@ -3779,21 +3939,66 @@ impl LxPureApp {
                                                             .overflow_hidden()
                                                             .gap(px(2.))
                                                             .child(
-                                                                div()
+                                                                h_flex()
                                                                     .w_full()
-                                                                    .overflow_hidden()
-                                                                    .whitespace_nowrap()
-                                                                    .truncate()
-                                                                    .text_size(px(13.5))
-                                                                    .font_weight(
-                                                                        FontWeight::SEMIBOLD,
+                                                                    .min_w_0()
+                                                                    .items_center()
+                                                                    .gap(px(6.))
+                                                                    .child(
+                                                                        div()
+                                                                            .min_w_0()
+                                                                            .overflow_hidden()
+                                                                            .whitespace_nowrap()
+                                                                            .truncate()
+                                                                            .text_size(px(13.5))
+                                                                            .font_weight(
+                                                                                FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .text_color(if is_current {
+                                                                                p.accent
+                                                                            } else {
+                                                                                p.text_primary
+                                                                            })
+                                                                            .child(track.title.clone()),
                                                                     )
-                                                                    .text_color(if is_current {
-                                                                        p.accent
-                                                                    } else {
-                                                                        p.text_primary
-                                                                    })
-                                                                    .child(track.title.clone()),
+                                                                    .when_some(
+                                                                        this.render_downloaded_badge(
+                                                                            p, &track.id,
+                                                                        ),
+                                                                        |el, badge| {
+                                                                            el.child(
+                                                                                div()
+                                                                                    .flex_shrink_0()
+                                                                                    .child(badge),
+                                                                            )
+                                                                        },
+                                                                    )
+                                                                    .when(
+                                                                        this.downloaded_quality(
+                                                                            &track.id,
+                                                                        )
+                                                                        .is_none(),
+                                                                        |el| {
+                                                                            el.when_some(
+                                                                                track.format_badge
+                                                                                    .clone(),
+                                                                                |el, badge| {
+                                                                                    el.child(
+                                                                                        div()
+                                                                                            .flex_shrink_0()
+                                                                                            .px(px(6.))
+                                                                                            .py(px(2.))
+                                                                                            .rounded(px(5.))
+                                                                                            .bg(p.surface_elevated)
+                                                                                            .text_size(px(10.))
+                                                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                                                            .text_color(p.text_secondary)
+                                                                                            .child(badge),
+                                                                                    )
+                                                                                },
+                                                                            )
+                                                                        },
+                                                                    ),
                                                             )
                                                             .child(
                                                                 div()
@@ -3828,40 +4033,6 @@ impl LxPureApp {
                                                             .flex_shrink_0()
                                                             .items_center()
                                                             .gap(px(4.))
-                                                            .when_some(
-                                                                this.render_downloaded_badge(
-                                                                    p, &track.id,
-                                                                ),
-                                                                |el, badge| el.child(badge),
-                                                            )
-                                                            .when(
-                                                                this.downloaded_quality(&track.id)
-                                                                    .is_none(),
-                                                                |el| {
-                                                                    el.when_some(
-                                                                        track.format_badge.clone(),
-                                                                        |el, badge| {
-                                                                            el.child(
-                                                                                div()
-                                                                                    .px(px(6.))
-                                                                                    .py(px(2.))
-                                                                                    .rounded(px(5.))
-                                                                                    .bg(p.surface_elevated)
-                                                                                    .text_size(
-                                                                                        px(10.),
-                                                                                    )
-                                                                                    .font_weight(
-                                                                                        FontWeight::SEMIBOLD,
-                                                                                    )
-                                                                                    .text_color(
-                                                                                        p.text_secondary,
-                                                                                    )
-                                                                                    .child(badge),
-                                                                            )
-                                                                        },
-                                                                    )
-                                                                },
-                                                            )
                                                             .child(
                                                                 div()
                                                                     .w(px(42.))
@@ -3877,8 +4048,22 @@ impl LxPureApp {
                                                                     .cursor_pointer()
                                                                     .size(px(28.))
                                                                     .rounded(px(99.))
+                                                                    .when(!is_fav, |el| {
+                                                                        el.opacity(0.)
+                                                                            .group_hover(
+                                                                                row_group.clone(),
+                                                                                |s| s.opacity(1.),
+                                                                            )
+                                                                    })
                                                                     .hover(move |s| {
                                                                         s.bg(p.surface_elevated)
+                                                                    })
+                                                                    .active(move |s| {
+                                                                        s.opacity(0.7)
+                                                                    })
+                                                                    .tooltip(|window, cx| {
+                                                                        Tooltip::new("收藏 / 取消收藏")
+                                                                            .build(window, cx)
                                                                     })
                                                                     .flex()
                                                                     .items_center()
@@ -3910,8 +4095,19 @@ impl LxPureApp {
                                                                     .cursor_pointer()
                                                                     .size(px(28.))
                                                                     .rounded(px(99.))
+                                                                    .opacity(0.)
+                                                                    .group_hover(row_group.clone(), |s| {
+                                                                        s.opacity(1.)
+                                                                    })
                                                                     .hover(move |s| {
                                                                         s.bg(p.surface_elevated)
+                                                                    })
+                                                                    .active(move |s| {
+                                                                        s.opacity(0.7)
+                                                                    })
+                                                                    .tooltip(|window, cx| {
+                                                                        Tooltip::new("加入歌单")
+                                                                            .build(window, cx)
                                                                     })
                                                                     .flex()
                                                                     .items_center()
@@ -3943,8 +4139,20 @@ impl LxPureApp {
                                                                         .cursor_pointer()
                                                                         .size(px(28.))
                                                                         .rounded(px(99.))
+                                                                        .opacity(0.)
+                                                                        .group_hover(
+                                                                            row_group.clone(),
+                                                                            |s| s.opacity(1.),
+                                                                        )
                                                                         .hover(move |s| {
                                                                             s.bg(rgba(0xE11D4822))
+                                                                        })
+                                                                        .active(move |s| {
+                                                                            s.opacity(0.7)
+                                                                        })
+                                                                        .tooltip(|window, cx| {
+                                                                            Tooltip::new("移出歌单")
+                                                                                .build(window, cx)
                                                                         })
                                                                         .flex()
                                                                         .items_center()
@@ -3987,8 +4195,19 @@ impl LxPureApp {
                                                                     .cursor_pointer()
                                                                     .size(px(28.))
                                                                     .rounded(px(99.))
+                                                                    .opacity(0.)
+                                                                    .group_hover(row_group, |s| {
+                                                                        s.opacity(1.)
+                                                                    })
                                                                     .hover(move |s| {
                                                                         s.bg(p.surface_elevated)
+                                                                    })
+                                                                    .active(move |s| {
+                                                                        s.opacity(0.7)
+                                                                    })
+                                                                    .tooltip(|window, cx| {
+                                                                        Tooltip::new("更多操作")
+                                                                            .build(window, cx)
                                                                     })
                                                                     .flex()
                                                                     .items_center()
@@ -5076,7 +5295,14 @@ impl LxPureApp {
             })
     }
 
-    fn render_player_bar(&self, p: LxPalette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_player_bar(
+        &self,
+        p: LxPalette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let vp_w = f32::from(window.viewport_size().width);
+        let compact = vp_w < 980.0;
         let track = self.snapshot.current_track.as_ref();
         let is_fav = track.is_some_and(|t| self.library.is_favorite(&t.id));
         let title_str = track
@@ -5152,18 +5378,25 @@ impl LxPureApp {
                 h_flex()
                     .flex_1()
                     .min_w_0()
-                    .max_w(px(300.))
+                    .max_w(px(if compact { 220. } else { 300. }))
                     .items_center()
                     .gap(px(10.))
                     .child(
                         div()
                             .id("player-bar-cover")
+                            .relative()
+                            .group("bar-cover")
                             .flex_shrink_0()
                             .cursor_pointer()
                             .rounded(px(11.))
+                            .overflow_hidden()
                             .border_1()
                             .border_color(p.hairline)
                             .hover(move |s| s.border_color(p.accent))
+                            .active(move |s| s.opacity(0.85))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("打开全屏沉浸播放").build(window, cx)
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.context_menu = None;
                                 this.playlist_context_menu = None;
@@ -5171,7 +5404,26 @@ impl LxPureApp {
                                 this.last_auto_lyric_idx = None;
                                 cx.notify();
                             }))
-                            .child(render_cover_art(cover.as_deref(), 48., 10.)),
+                            .child(render_cover_art(cover.as_deref(), 48., 10.))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(0.))
+                                    .left(px(0.))
+                                    .right(px(0.))
+                                    .bottom(px(0.))
+                                    .bg(rgba(0x00000080))
+                                    .opacity(0.)
+                                    .group_hover("bar-cover", |s| s.opacity(1.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::new(IconName::ChevronUp)
+                                            .size(px(18.))
+                                            .text_color(rgb(0xFFFFFF)),
+                                    ),
+                            ),
                     )
                     .child(
                         v_flex()
@@ -5218,7 +5470,11 @@ impl LxPureApp {
                                                     p.hairline
                                                 })
                                                 .hover(move |s| s.border_color(p.accent_border))
-                                                .text_size(px(9.5))
+                                                .active(move |s| s.opacity(0.78))
+                                                .tooltip(|window, cx| {
+                                                    Tooltip::new("播放音质").build(window, cx)
+                                                })
+                                                .text_size(px(10.5))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(if quality_sheet_open {
                                                     p.accent
@@ -5249,6 +5505,10 @@ impl LxPureApp {
                                     .size(px(30.))
                                     .rounded(px(99.))
                                     .hover(move |s| s.bg(p.surface_hover))
+                                    .active(move |s| s.bg(p.surface_elevated))
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("收藏 / 取消收藏").build(window, cx)
+                                    })
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -5273,6 +5533,10 @@ impl LxPureApp {
                                         .size(px(30.))
                                         .rounded(px(99.))
                                         .hover(move |s| s.bg(p.surface_hover))
+                                        .active(move |s| s.bg(p.surface_elevated))
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("加入歌单").build(window, cx)
+                                        })
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -5307,6 +5571,8 @@ impl LxPureApp {
                                     .size(px(28.))
                                     .rounded(px(99.))
                                     .hover(move |s| s.bg(p.surface_hover))
+                                    .active(move |s| s.bg(p.surface_elevated))
+                                    .tooltip(|window, cx| Tooltip::new("播放模式").build(window, cx))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -5326,6 +5592,8 @@ impl LxPureApp {
                                     .size(px(30.))
                                     .rounded(px(99.))
                                     .hover(move |s| s.bg(p.surface_hover))
+                                    .active(move |s| s.bg(p.surface_elevated))
+                                    .tooltip(|window, cx| Tooltip::new("上一首").build(window, cx))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -5342,9 +5610,15 @@ impl LxPureApp {
                                 div()
                                     .id("player-play-pause")
                                     .cursor_pointer()
-                                    .size(px(36.))
+                                    .size(px(38.))
                                     .rounded(px(99.))
                                     .bg(p.text_primary)
+                                    .hover(|s| s.opacity(0.88))
+                                    .active(|s| s.opacity(0.75))
+                                    .shadow_md()
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("播放 / 暂停 (Space)").build(window, cx)
+                                    })
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -5357,7 +5631,7 @@ impl LxPureApp {
                                         } else {
                                             IconName::Play
                                         })
-                                        .size(px(16.5))
+                                        .size(px(17.))
                                         .text_color(p.background),
                                     ),
                             )
@@ -5368,6 +5642,8 @@ impl LxPureApp {
                                     .size(px(30.))
                                     .rounded(px(99.))
                                     .hover(move |s| s.bg(p.surface_hover))
+                                    .active(move |s| s.bg(p.surface_elevated))
+                                    .tooltip(|window, cx| Tooltip::new("下一首").build(window, cx))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -5382,32 +5658,28 @@ impl LxPureApp {
                             )
                             .child(
                                 div()
-                                    .id("player-karaoke-btn")
+                                    .id("player-queue-toggle")
                                     .cursor_pointer()
-                                    .px(px(9.))
-                                    .py(px(3.5))
+                                    .size(px(30.))
                                     .rounded(px(99.))
-                                    .bg(p.accent_soft)
-                                    .border_1()
-                                    .border_color(p.accent_border)
+                                    .when(self.queue_drawer_open, |el| el.bg(p.accent_soft))
+                                    .hover(move |s| s.bg(p.surface_hover))
+                                    .active(move |s| s.bg(p.surface_elevated))
+                                    .tooltip(|window, cx| Tooltip::new("播放队列").build(window, cx))
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.))
+                                    .justify_center()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.destination = Destination::KaraokePlaylist;
-                                        cx.notify();
+                                        this.toggle_queue_drawer(cx);
                                     }))
                                     .child(
-                                        Icon::new(IconName::MicVocal)
-                                            .size(px(12.5))
-                                            .text_color(p.accent),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.accent)
-                                            .child("K歌"),
+                                        Icon::new(IconName::ListMusic)
+                                            .size(px(15.))
+                                            .text_color(if self.queue_drawer_open {
+                                                p.accent
+                                            } else {
+                                                p.text_secondary
+                                            }),
                                     ),
                             ),
                     )
@@ -5418,8 +5690,9 @@ impl LxPureApp {
                             .gap(px(8.))
                             .child(
                                 div()
-                                    .w(px(34.))
+                                    .w(px(42.))
                                     .flex_shrink_0()
+                                    .text_right()
                                     .text_size(px(11.))
                                     .text_color(p.text_tertiary)
                                     .child(Track::format_duration(self.snapshot.position_ms)),
@@ -5427,7 +5700,7 @@ impl LxPureApp {
                             .child(div().flex_1().min_w_0().child(Slider::new(&self.seek_slider)))
                             .child(
                                 div()
-                                    .w(px(34.))
+                                    .w(px(42.))
                                     .flex_shrink_0()
                                     .text_size(px(11.))
                                     .text_color(p.text_tertiary)
@@ -5436,12 +5709,48 @@ impl LxPureApp {
                     ),
             )
             .child(
-                // Right: lyrics toggle + sleep timer + queue + mute + volume + fullscreen
+                // Right: karaoke + lyrics toggle + sleep timer + mute + volume + fullscreen
                 h_flex()
                     .flex_shrink_0()
                     .items_center()
                     .justify_end()
                     .gap(px(4.))
+                    .child(
+                        div()
+                            .id("player-karaoke-btn")
+                            .cursor_pointer()
+                            .when(compact, |el| el.size(px(28.)))
+                            .when(!compact, |el| el.px(px(9.)).py(px(3.5)))
+                            .rounded(px(99.))
+                            .bg(p.accent_soft)
+                            .border_1()
+                            .border_color(p.accent_border)
+                            .hover(move |s| s.bg(p.accent_border))
+                            .active(move |s| s.opacity(0.78))
+                            .tooltip(|window, cx| Tooltip::new("卡拉OK歌单").build(window, cx))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(4.))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.destination = Destination::KaraokePlaylist;
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(IconName::MicVocal)
+                                    .size(px(if compact { 14. } else { 12.5 }))
+                                    .text_color(p.accent),
+                            )
+                            .when(!compact, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(p.accent)
+                                        .child("K歌"),
+                                )
+                            }),
+                    )
                     .child(
                         h_flex()
                             .id("player-desktop-lyrics")
@@ -5456,6 +5765,10 @@ impl LxPureApp {
                             })
                             .when(!desktop_lyrics_on, |el| {
                                 el.hover(move |s| s.bg(p.surface_hover))
+                            })
+                            .active(move |s| s.opacity(0.78))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("桌面歌词（右键锁定）").build(window, cx)
                             })
                             .items_center()
                             .justify_center()
@@ -5503,6 +5816,8 @@ impl LxPureApp {
                             .when(!(sleep_active || sleep_timer_open), |el| {
                                 el.hover(move |s| s.bg(p.surface_hover))
                             })
+                            .active(move |s| s.opacity(0.78))
+                            .tooltip(|window, cx| Tooltip::new("定时关闭").build(window, cx))
                             .items_center()
                             .justify_center()
                             .gap(px(4.))
@@ -5531,35 +5846,13 @@ impl LxPureApp {
                     )
                     .child(
                         div()
-                            .id("player-queue-toggle")
-                            .cursor_pointer()
-                            .size(px(30.))
-                            .rounded(px(8.))
-                            .when(self.queue_drawer_open, |el| el.bg(p.accent_soft))
-                            .hover(move |s| s.bg(p.surface_hover))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_queue_drawer(cx);
-                            }))
-                            .child(
-                                Icon::new(IconName::ListMusic)
-                                    .size(px(15.))
-                                    .text_color(if self.queue_drawer_open {
-                                        p.accent
-                                    } else {
-                                        p.text_secondary
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
                             .id("player-mute")
                             .cursor_pointer()
                             .size(px(28.))
                             .rounded(px(8.))
                             .hover(move |s| s.bg(p.surface_hover))
+                            .active(move |s| s.bg(p.surface_elevated))
+                            .tooltip(|window, cx| Tooltip::new("静音 / 取消静音").build(window, cx))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -5576,7 +5869,11 @@ impl LxPureApp {
                                 .text_color(p.text_secondary),
                             ),
                     )
-                    .child(div().w(px(68.)).child(Slider::new(&self.volume_slider)))
+                    .child(
+                        div()
+                            .w(px(if compact { 64. } else { 86. }))
+                            .child(Slider::new(&self.volume_slider)),
+                    )
                     .child(
                         div()
                             .id("player-fullscreen")
@@ -5584,6 +5881,8 @@ impl LxPureApp {
                             .size(px(30.))
                             .rounded(px(8.))
                             .hover(move |s| s.bg(p.surface_hover))
+                            .active(move |s| s.bg(p.surface_elevated))
+                            .tooltip(|window, cx| Tooltip::new("全屏沉浸播放").build(window, cx))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -7331,7 +7630,7 @@ impl Render for LxPureApp {
                                 el.child(self.render_queue_drawer(p, cx))
                             }),
                     )
-                    .child(self.render_player_bar(p, cx))
+                    .child(self.render_player_bar(p, window, cx))
                     .into_any_element()
             })
             .when_some(self.render_floating_toast(p), |el, toast| el.child(toast))
