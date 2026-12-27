@@ -1,10 +1,11 @@
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, AppContext, ClickEvent, Context, Entity, FocusHandle,
-    Focusable, FontWeight, ImageCache, ImageCacheError, ImageCacheItem, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement, Render, RenderImage,
-    Resource, SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription,
-    UniformListScrollHandle, Window, WindowControlArea, div, image_cache, img, linear_color_stop,
-    linear_gradient, prelude::FluentBuilder as _, px, rgb, rgba, uniform_list,
+    Animation, AnimationExt, AnyElement, App, AppContext, BoxShadow, ClickEvent, Context, Entity,
+    FocusHandle, Focusable, FontWeight, ImageCache, ImageCacheError, ImageCacheItem,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement, Render,
+    RenderImage, Resource, SharedString, StatefulInteractiveElement, Styled, StyledImage,
+    Subscription, UniformListScrollHandle, Window, WindowControlArea, div, image_cache, img,
+    linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, relative, rgb, rgba,
+    uniform_list,
 };
 use std::cmp::Ordering;
 use gpui_component::{
@@ -51,7 +52,7 @@ use crate::native::win_host::{
 use crate::ui::karaoke_ui::KaraokeRoomState;
 use crate::ui::online_pages::SearchScope;
 use crate::ui::player_full::{play_mode_icon, render_cover_art, render_full_player};
-use crate::ui::theme::{LxPalette, sync_gpui_theme};
+use crate::ui::theme::{AccentPreset, LxPalette, sync_gpui_theme};
 
 const MAX_GPU_CACHED_IMAGES: usize = 72;
 
@@ -456,6 +457,7 @@ pub struct LxPureApp {
 
     pub(crate) destination: Destination,
     pub(crate) sidebar_collapsed: bool,
+    pub(crate) theme_picker_open: bool,
     pub(crate) full_player_open: bool,
     pub(crate) full_player_tab: FullPlayerTab,
     pub(crate) sleep_timer: SleepTimer,
@@ -601,11 +603,11 @@ impl LxPureApp {
             cx,
         );
         sync_gpui_theme(
-            if library.is_dark {
-                LxPalette::dark()
-            } else {
-                LxPalette::light()
-            },
+            LxPalette::resolve(
+                library.is_dark,
+                AccentPreset::from_key(&library.accent_preset),
+                None,
+            ),
             cx,
         );
         if let (Some(hwnd), Ok(api)) = (find_window_by_title("轻雪音乐"), NativeMediaApi::global()) {
@@ -845,6 +847,7 @@ impl LxPureApp {
             lyric_generation: 0,
             destination: Destination::Library,
             sidebar_collapsed: false,
+            theme_picker_open: false,
             full_player_open: false,
             full_player_tab: FullPlayerTab::Split,
             sleep_timer: SleepTimer::Off,
@@ -1971,11 +1974,21 @@ impl LxPureApp {
     }
 
     fn palette(&self) -> LxPalette {
-        if self.library.is_dark {
-            LxPalette::dark()
-        } else {
-            LxPalette::light()
+        LxPalette::resolve(
+            self.library.is_dark,
+            AccentPreset::from_key(&self.library.accent_preset),
+            self.snapshot.current_track.as_ref().map(|_| self.ambient),
+        )
+    }
+
+    fn set_accent_preset(&mut self, key: &str, cx: &mut Context<Self>) {
+        if self.library.accent_preset != key {
+            self.library.accent_preset = key.to_string();
+            self.save_library();
         }
+        let p = self.palette();
+        sync_gpui_theme(p, cx);
+        cx.notify();
     }
 
     pub(crate) fn save_library(&self) {
@@ -1999,6 +2012,8 @@ impl LxPureApp {
 
         let cover_local = self.resolved_cover_for(track);
         self.ambient = extract_ambient_colors(cover_local.as_deref().map(Path::new));
+        let pal = self.palette();
+        sync_gpui_theme(pal, cx);
         self.programmatic_seek_update = true;
         self.seek_slider.update(cx, |s, cx| s.set_value(0.0, window, cx));
         self.programmatic_seek_update = false;
@@ -2054,6 +2069,8 @@ impl LxPureApp {
                             cur.cover_path = Some(cover_path.clone());
                         }
                         this.ambient = extract_ambient_colors(Some(Path::new(&cover_path)));
+                        let pal = this.palette();
+                        sync_gpui_theme(pal, cx);
                         changed = true;
                     }
                     if changed {
@@ -2499,14 +2516,8 @@ impl LxPureApp {
             Some(window),
             cx,
         );
-        sync_gpui_theme(
-            if self.library.is_dark {
-                LxPalette::dark()
-            } else {
-                LxPalette::light()
-            },
-            cx,
-        );
+        let p = self.palette();
+        sync_gpui_theme(p, cx);
         if let (Some(hwnd), Ok(api)) = (find_window_by_title("轻雪音乐"), NativeMediaApi::global()) {
             api.set_window_chrome(hwnd, self.library.is_dark, true);
         }
@@ -2626,17 +2637,14 @@ impl LxPureApp {
     fn render_title_bar(&self, p: LxPalette, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_max = window.is_maximized();
         let sidebar_collapsed = self.sidebar_collapsed;
-        // Frameless title bar where ONLY the drag regions carry WindowControlArea::Drag,
-        // so the theme toggle and all controls never have clicks swallowed on Windows.
+        // Frameless transparent title bar blended into the deep canvas: only the drag
+        // regions carry WindowControlArea::Drag so all controls stay clickable on Windows.
         h_flex()
             .w_full()
-            .h(px(36.))
+            .h(px(44.))
             .flex_shrink_0()
             .pl(px(12.))
             .pr(px(0.))
-            .bg(p.sidebar)
-            .border_b_1()
-            .border_color(p.hairline)
             .items_center()
             .child(
                 h_flex()
@@ -2652,26 +2660,26 @@ impl LxPureApp {
                             .gap(px(8.))
                             .child(
                                 div()
-                                    .size(px(21.))
-                                    .rounded(px(6.))
+                                    .size(px(24.))
+                                    .rounded(px(7.))
                                     .bg(linear_gradient(
                                         135.,
-                                        linear_color_stop(rgb(0x38BDF8), 0.),
-                                        linear_color_stop(rgb(0x6366F1), 1.),
+                                        linear_color_stop(p.accent, 0.),
+                                        linear_color_stop(p.accent.opacity(0.65), 1.),
                                     ))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .child(
                                         Icon::new(IconName::Music2)
-                                            .size(px(12.))
-                                            .text_color(rgb(0xFFFFFF)),
+                                            .size(px(13.))
+                                            .text_color(p.accent_fg),
                                     ),
                             )
                             .child(
                                 div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::BOLD)
                                     .text_color(p.text_primary)
                                     .child("轻雪音乐"),
                             ),
@@ -2721,19 +2729,20 @@ impl LxPureApp {
                     .id("titlebar-quick-search")
                     .cursor_pointer()
                     .flex_shrink_0()
-                    .w(px(240.))
-                    .h(px(26.))
-                    .px(px(10.))
+                    .w(px(320.))
+                    .h(px(30.))
+                    .px(px(12.))
                     .rounded(px(99.))
                     .bg(p.surface)
                     .border_1()
-                    .border_color(p.hairline)
-                    .hover(move |s| s.border_color(p.accent_border))
+                    .border_color(p.hairline_strong)
+                    .hover(move |s| s.border_color(p.accent_border).bg(p.surface_elevated))
                     .active(|s| s.opacity(0.82))
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(7.))
                     .on_click(cx.listener(|this, _, window, cx| {
+                        this.theme_picker_open = false;
                         this.full_player_open = false;
                         this.destination = Destination::Search;
                         this.focus_global_search_input(window, cx);
@@ -2741,7 +2750,7 @@ impl LxPureApp {
                     }))
                     .child(
                         Icon::new(IconName::Search)
-                            .size(px(12.))
+                            .size(px(13.))
                             .text_color(p.text_tertiary),
                     )
                     .child(
@@ -2751,16 +2760,19 @@ impl LxPureApp {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .truncate()
-                            .text_size(px(11.5))
+                            .text_size(px(12.5))
                             .text_color(p.text_tertiary)
                             .child("搜索歌曲、歌手或专辑..."),
                     )
                     .child(
                         div()
                             .flex_shrink_0()
-                            .px(px(5.))
-                            .rounded(px(4.))
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(6.))
                             .bg(p.surface_elevated)
+                            .border_1()
+                            .border_color(p.hairline)
                             .text_size(px(10.))
                             .text_color(p.text_secondary)
                             .child("Ctrl+F"),
@@ -2778,6 +2790,52 @@ impl LxPureApp {
                     .h_full()
                     .items_center()
                     .gap(px(4.))
+                    .child(
+                        div()
+                            .id("theme-palette-btn")
+                            .relative()
+                            .cursor_pointer()
+                            .size(px(28.))
+                            .mr(px(4.))
+                            .rounded(px(7.))
+                            .when(self.theme_picker_open, |el| el.bg(p.accent_soft))
+                            .when(!self.theme_picker_open, move |el| {
+                                el.hover(move |s| s.bg(p.surface_hover))
+                                    .active(move |s| s.bg(p.surface_elevated))
+                            })
+                            .tooltip(|window, cx| {
+                                Tooltip::new("主题配色与封面自适应").build(window, cx)
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.theme_picker_open = !this.theme_picker_open;
+                                this.quality_sheet_open = false;
+                                this.sleep_timer_open = false;
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(IconName::Palette)
+                                    .size(px(14.5))
+                                    .text_color(if self.theme_picker_open {
+                                        p.accent
+                                    } else {
+                                        p.text_secondary
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .bottom(px(4.))
+                                    .right(px(4.))
+                                    .size(px(6.))
+                                    .rounded(px(99.))
+                                    .bg(p.accent)
+                                    .border_1()
+                                    .border_color(p.canvas_bg),
+                            ),
+                    )
                     .child(
                         div()
                             .id("theme-toggle")
@@ -2865,6 +2923,337 @@ impl LxPureApp {
                             ),
                     ),
             )
+    }
+
+    fn render_theme_picker_popover(&self, p: LxPalette, cx: &mut Context<Self>) -> AnyElement {
+        let current = AccentPreset::from_key(&self.library.accent_preset);
+        let is_dark_now = self.library.is_dark;
+        let has_track = self.snapshot.current_track.is_some();
+
+        let mode_button = |id: &'static str,
+                           icon: IconName,
+                           label: &'static str,
+                           active: bool,
+                           target_dark: bool,
+                           cx: &mut Context<Self>| {
+            h_flex()
+                .id(id)
+                .flex_1()
+                .h(px(32.))
+                .rounded(px(10.))
+                .cursor_pointer()
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .bg(if active { p.accent_soft } else { p.surface_elevated })
+                .border_1()
+                .border_color(if active { p.accent_border } else { p.hairline })
+                .when(!active, move |el| el.hover(move |s| s.border_color(p.accent_border)))
+                .text_size(px(11.5))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active { p.accent } else { p.text_secondary })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.library.is_dark != target_dark {
+                        this.toggle_theme(window, cx);
+                    }
+                }))
+                .child(
+                    Icon::new(icon)
+                        .size(px(13.))
+                        .text_color(if active { p.accent } else { p.text_secondary }),
+                )
+                .child(label)
+        };
+
+        let mut preset_grid = h_flex().w_full().flex_wrap().gap(px(6.));
+        for &preset in AccentPreset::all()
+            .iter()
+            .filter(|preset| **preset != AccentPreset::Dynamic)
+        {
+            let active = current == preset;
+            let swatch: gpui::Hsla = rgb(preset.swatch_rgb()).into();
+            preset_grid = preset_grid.child(
+                v_flex()
+                    .id(SharedString::from(format!("theme-preset-{}", preset.key())))
+                    .w(px(88.))
+                    .items_center()
+                    .gap(px(6.))
+                    .py(px(10.))
+                    .px(px(6.))
+                    .rounded(px(12.))
+                    .cursor_pointer()
+                    .bg(if active {
+                        p.accent_soft
+                    } else {
+                        p.surface_elevated
+                    })
+                    .border_1()
+                    .border_color(if active { p.accent_border } else { p.hairline })
+                    .hover(move |s| s.border_color(p.accent_border))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_accent_preset(preset.key(), cx);
+                    }))
+                    .child(
+                        div()
+                            .size(px(26.))
+                            .rounded(px(99.))
+                            .bg(swatch)
+                            .border_2()
+                            .border_color(if active {
+                                p.text_primary
+                            } else {
+                                p.surface
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                p.text_primary
+                            } else {
+                                p.text_secondary
+                            })
+                            .child(preset.label()),
+                    ),
+            );
+        }
+
+        let panel = v_flex()
+            .id("theme-picker-panel")
+            .w(px(316.))
+            .p(px(16.))
+            .rounded(px(20.))
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.hairline_strong)
+            .shadow_xl()
+            .gap(px(12.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(9.))
+                            .child(
+                                Icon::new(IconName::Palette)
+                                    .size(px(16.))
+                                    .text_color(p.accent),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(1.))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(p.text_primary)
+                                            .child("主题配色"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(p.text_tertiary)
+                                            .child("随封面律动，或固定专属强调色"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("theme-picker-close")
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .size(px(26.))
+                            .rounded(px(99.))
+                            .hover(move |s| s.bg(p.surface_hover))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.theme_picker_open = false;
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(IconName::X)
+                                    .size(px(13.))
+                                    .text_color(p.text_secondary),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .id("theme-preset-dynamic")
+                    .w_full()
+                    .cursor_pointer()
+                    .items_center()
+                    .gap(px(10.))
+                    .p(px(11.))
+                    .rounded(px(14.))
+                    .bg(if current == AccentPreset::Dynamic {
+                        p.accent_soft
+                    } else {
+                        p.surface_elevated
+                    })
+                    .border_1()
+                    .border_color(if current == AccentPreset::Dynamic {
+                        p.accent_border
+                    } else {
+                        p.hairline
+                    })
+                    .hover(move |s| s.border_color(p.accent_border))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_accent_preset(AccentPreset::Dynamic.key(), cx);
+                    }))
+                    .child(
+                        div()
+                            .size(px(30.))
+                            .flex_shrink_0()
+                            .rounded(px(99.))
+                            .bg(p.accent_soft)
+                            .border_1()
+                            .border_color(p.accent_border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(IconName::Sparkles)
+                                    .size(px(15.))
+                                    .text_color(p.accent),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_primary)
+                                            .child("封面自适应动态主色"),
+                                    )
+                                    .when(current == AccentPreset::Dynamic, |el| {
+                                        el.child(
+                                            div()
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded(px(99.))
+                                                .bg(p.accent)
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.accent_fg)
+                                                .child("当前"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.text_tertiary)
+                                    .child(if has_track {
+                                        "正随当前专辑封面实时提取氛围主色"
+                                    } else {
+                                        "播放歌曲后自动提取封面主色"
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .size(px(20.))
+                            .rounded(px(99.))
+                            .bg(p.accent)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(current == AccentPreset::Dynamic, |el| {
+                                el.child(
+                                    Icon::new(IconName::Check)
+                                        .size(px(11.))
+                                        .text_color(p.accent_fg),
+                                )
+                            }),
+                    ),
+            )
+            .child(preset_grid)
+            .child(div().w_full().h(px(1.)).bg(p.hairline))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_tertiary)
+                            .child("界面外观"),
+                    )
+                    .child(mode_button(
+                        "theme-mode-light",
+                        IconName::Sun,
+                        "浅色",
+                        !is_dark_now,
+                        false,
+                        cx,
+                    ))
+                    .child(mode_button(
+                        "theme-mode-dark",
+                        IconName::Moon,
+                        "深色",
+                        is_dark_now,
+                        true,
+                        cx,
+                    )),
+            );
+
+        div()
+            .id("theme-picker-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.theme_picker_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(48.))
+                    .right(px(14.))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(panel),
+            )
+            .into_any_element()
     }
 
     fn render_sidebar_item(
@@ -2989,7 +3378,14 @@ impl LxPureApp {
             .child(label)
     }
 
-    fn render_sidebar(&self, p: LxPalette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sidebar(&mut self, p: LxPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let playlist_cover_tracks: Vec<Track> = self
+            .library
+            .playlists
+            .iter()
+            .filter_map(|pl| pl.tracks.first().cloned())
+            .collect();
+        self.ensure_visible_covers(&playlist_cover_tracks, cx);
         let engine_ok = self.diagnostics.audio_caps.is_some();
         let local_badge = (!self.library.local_tracks.is_empty())
             .then(|| self.library.local_tracks.len().to_string());
@@ -3016,18 +3412,22 @@ impl LxPureApp {
             let pl_id_ctx = pl.id.clone();
             let pl_name_ctx = pl.name.clone();
             let pl_count = pl.tracks.len();
+            let pl_cover = pl
+                .tracks
+                .first()
+                .and_then(|track| self.resolved_cover_for(track));
             let pl_group = SharedString::from(format!("sidebar-pl-{}", pl.id));
             playlist_rows = playlist_rows.child(
                 h_flex()
                     .id(SharedString::from(format!("nav-pl-{}", pl.id)))
                     .group(pl_group.clone())
                     .w_full()
-                    .h(px(34.))
-                    .px(px(10.))
+                    .h(px(40.))
+                    .px(px(8.))
                     .rounded(px(10.))
                     .cursor_pointer()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(9.))
                     .when(selected, |el| {
                         el.bg(p.accent_soft)
                             .border_1()
@@ -3064,11 +3464,7 @@ impl LxPureApp {
                             .scroll_to_item(0, gpui::ScrollStrategy::Top);
                         cx.notify();
                     }))
-                    .child(
-                        Icon::new(IconName::ListMusic)
-                            .size(px(14.5))
-                            .text_color(if selected { p.accent } else { p.text_secondary }),
-                    )
+                    .child(render_cover_art(pl_cover.as_deref(), 28., 6.))
                     .child(
                         div()
                             .flex_1()
@@ -3137,12 +3533,15 @@ impl LxPureApp {
 
         let collapsed = self.sidebar_collapsed;
         v_flex()
-            .w(px(if collapsed { 62. } else { 228. }))
+            .w(px(if collapsed { 64. } else { 236. }))
             .h_full()
             .flex_shrink_0()
+            .rounded(px(16.))
             .bg(p.sidebar)
-            .border_r_1()
+            .border_1()
             .border_color(p.hairline)
+            .shadow_sm()
+            .overflow_hidden()
             .p(px(if collapsed { 8. } else { 10. }))
             .justify_between()
             .child(
@@ -4975,14 +5374,33 @@ impl LxPureApp {
         );
 
         let mut container = v_flex()
+            .relative()
             .flex_1()
             .min_w_0()
             .h_full()
             .min_h_0()
+            .rounded(px(16.))
             .bg(p.background)
+            .border_1()
+            .border_color(p.hairline)
+            .overflow_hidden()
             .px(px(24.))
-            .py(px(18.))
-            .gap(px(14.));
+            .pt(px(20.))
+            .pb(px(14.))
+            .gap(px(14.))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(0.))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .h(px(220.))
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(p.ambient_wash, 0.),
+                        linear_color_stop(p.ambient_wash.opacity(0.), 1.),
+                    )),
+            );
 
         if !uses_collection_hero {
             container = container.child(
@@ -5330,12 +5748,15 @@ impl LxPureApp {
         let scroll_handle = self.queue_list_scroll.clone();
 
         v_flex()
-            .w(px(300.))
+            .w(px(320.))
             .h_full()
             .flex_shrink_0()
+            .rounded(px(16.))
             .bg(p.sidebar)
-            .border_l_1()
-            .border_color(p.hairline_strong)
+            .border_1()
+            .border_color(p.hairline)
+            .shadow_md()
+            .overflow_hidden()
             .p(px(14.))
             .gap(px(10.))
             .child(
@@ -5353,6 +5774,37 @@ impl LxPureApp {
                         h_flex()
                             .items_center()
                             .gap(px(6.))
+                            .when(queue_len > 0, |el| {
+                                el.child(
+                                    div()
+                                        .id("queue-locate-current")
+                                        .cursor_pointer()
+                                        .size(px(26.))
+                                        .rounded(px(99.))
+                                        .hover(move |s| s.bg(p.surface_hover))
+                                        .active(move |s| s.bg(p.surface_elevated))
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("定位到当前播放").build(window, cx)
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(idx) = this.snapshot.current_index {
+                                                this.queue_list_scroll.scroll_to_item(
+                                                    idx,
+                                                    gpui::ScrollStrategy::Center,
+                                                );
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            Icon::new(IconName::LocateFixed)
+                                                .size(px(13.5))
+                                                .text_color(p.text_secondary),
+                                        ),
+                                )
+                            })
                             .when(queue_len > 0, |el| {
                                 el.child(
                                     div()
@@ -5559,18 +6011,66 @@ impl LxPureApp {
         let sleep_active = sleep_badge.is_some();
         let sleep_timer_open = self.sleep_timer_open;
         let quality_sheet_open = self.quality_sheet_open;
+        let progress = if self.snapshot.duration_ms > 0 {
+            (self.snapshot.position_ms as f32 / self.snapshot.duration_ms as f32).clamp(0., 1.)
+        } else {
+            0.
+        };
 
-        h_flex()
+        div()
             .w_full()
-            .h(px(76.))
             .flex_shrink_0()
-            .px(px(18.))
-            .bg(p.player_bar)
-            .border_t_1()
-            .border_color(p.hairline_strong)
-            .items_center()
-            .justify_between()
-            .gap(px(14.))
+            .px(px(10.))
+            .pb(px(10.))
+            .pt(px(8.))
+            .child(
+                v_flex()
+                    .relative()
+                    .w_full()
+                    .h(px(82.))
+                    .rounded(px(18.))
+                    .bg(p.player_bar)
+                    .border_1()
+                    .border_color(p.ambient_glow)
+                    .shadow_xl()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(0.))
+                            .left(px(0.))
+                            .right(px(0.))
+                            .h(px(2.5))
+                            .bg(p.hairline)
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(progress))
+                                    .bg(p.accent),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(0.))
+                            .bottom(px(0.))
+                            .left(px(0.))
+                            .w(px(340.))
+                            .bg(linear_gradient(
+                                90.,
+                                linear_color_stop(p.ambient_wash, 0.),
+                                linear_color_stop(p.ambient_wash.opacity(0.), 1.),
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .relative()
+                            .w_full()
+                            .h_full()
+                            .px(px(18.))
+                            .items_center()
+                            .justify_between()
+                            .gap(px(14.))
             .child(
                 // Left: clickable artwork + title/quality pill + artist + favorite + add-to-playlist
                 h_flex()
@@ -5586,7 +6086,8 @@ impl LxPureApp {
                             .group("bar-cover")
                             .flex_shrink_0()
                             .cursor_pointer()
-                            .rounded(px(11.))
+                            .rounded(px(12.))
+                            .shadow_md()
                             .overflow_hidden()
                             .border_1()
                             .border_color(p.hairline)
@@ -5602,7 +6103,7 @@ impl LxPureApp {
                                 this.last_auto_lyric_idx = None;
                                 cx.notify();
                             }))
-                            .child(render_cover_art(cover.as_deref(), 48., 10.))
+                            .child(render_cover_art(cover.as_deref(), 52., 12.))
                             .child(
                                 div()
                                     .absolute()
@@ -5683,6 +6184,7 @@ impl LxPureApp {
                                                     this.quality_sheet_open =
                                                         !this.quality_sheet_open;
                                                     this.sleep_timer_open = false;
+                                                    this.theme_picker_open = false;
                                                     cx.notify();
                                                 }))
                                                 .child(qtext),
@@ -5808,12 +6310,15 @@ impl LxPureApp {
                                 div()
                                     .id("player-play-pause")
                                     .cursor_pointer()
-                                    .size(px(38.))
+                                    .size(px(40.))
                                     .rounded(px(99.))
-                                    .bg(p.text_primary)
-                                    .hover(|s| s.opacity(0.88))
-                                    .active(|s| s.opacity(0.75))
-                                    .shadow_md()
+                                    .bg(p.accent)
+                                    .hover(|s| s.opacity(0.90))
+                                    .active(|s| s.opacity(0.76))
+                                    .shadow(vec![
+                                        BoxShadow::new(px(0.), px(5.), p.accent.opacity(0.42).into())
+                                            .blur_radius(px(18.)),
+                                    ])
                                     .tooltip(|window, cx| {
                                         Tooltip::new("播放 / 暂停 (Space)").build(window, cx)
                                     })
@@ -5829,8 +6334,8 @@ impl LxPureApp {
                                         } else {
                                             IconName::Play
                                         })
-                                        .size(px(17.))
-                                        .text_color(p.background),
+                                        .size(px(18.))
+                                        .text_color(p.accent_fg),
                                     ),
                             )
                             .child(
@@ -6029,6 +6534,7 @@ impl LxPureApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.sleep_timer_open = !this.sleep_timer_open;
                                 this.quality_sheet_open = false;
+                                this.theme_picker_open = false;
                                 cx.notify();
                             }))
                             .child(
@@ -6097,7 +6603,9 @@ impl LxPureApp {
                                     .text_color(p.text_secondary),
                             ),
                     ),
+                ),
             )
+        )
     }
 
     fn render_context_menu(
@@ -7754,8 +8262,8 @@ impl LxPureApp {
         Some(
             h_flex()
                 .absolute()
-                .right(px(if self.queue_drawer_open { 320. } else { 20. }))
-                .bottom(px(90.))
+                .right(px(if self.queue_drawer_open { 344. } else { 24. }))
+                .bottom(px(104.))
                 .max_w(px(420.))
                 .px(px(14.))
                 .py(px(8.))
@@ -7805,6 +8313,9 @@ impl LxPureApp {
 
 impl Render for LxPureApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.full_player_open || self.karaoke_room.open {
+            self.theme_picker_open = false;
+        }
         let p = self.palette();
         let show_standard_titlebar = !self.full_player_open;
         let root = v_flex()
@@ -7812,7 +8323,7 @@ impl Render for LxPureApp {
             .track_focus(&self.hotkey_focus)
             .on_key_down(cx.listener(Self::on_window_key_down))
             .size_full()
-            .bg(p.background)
+            .bg(p.canvas_bg)
             .text_color(p.text_primary)
             .font_family("Microsoft YaHei UI")
             .when(show_standard_titlebar, |el| {
@@ -7839,6 +8350,7 @@ impl Render for LxPureApp {
                                 .left_0()
                                 .right_0()
                                 .bg(rgba(0x00000048))
+                                .p(px(10.))
                                 .flex()
                                 .justify_end()
                                 .on_mouse_down(
@@ -7869,6 +8381,8 @@ impl Render for LxPureApp {
                             .flex_1()
                             .w_full()
                             .min_h_0()
+                            .px(px(10.))
+                            .gap(px(10.))
                             .child(self.render_sidebar(p, cx))
                             .child(self.render_content(p, window, cx))
                             .when(self.queue_drawer_open, |el| {
@@ -7885,6 +8399,10 @@ impl Render for LxPureApp {
             .when_some(self.render_playlist_context_menu(p, window, cx), |el, menu| {
                 el.child(menu)
             })
+            .when(
+                !self.full_player_open && !self.karaoke_room.open && self.theme_picker_open,
+                |el| el.child(self.render_theme_picker_popover(p, cx)),
+            )
             .when(
                 !self.full_player_open && !self.karaoke_room.open && self.quality_sheet_open,
                 |el| el.child(self.render_quality_popover(p, cx)),
