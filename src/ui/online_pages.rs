@@ -1,7 +1,8 @@
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder as _, px,
-    rgba, uniform_list,
+    Animation, AnimationExt, AnyElement, Context, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, relative, rgb, rgba,
+    uniform_list,
 };
 use gpui_component::{Icon, h_flex, input::Input, tooltip::Tooltip, v_flex};
 use gpui_kit_assets::IconName;
@@ -1083,6 +1084,27 @@ impl LxPureApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if tracks.is_empty() {
+            let loading = prefix == "search" && self.searching;
+            let icon_el: AnyElement = if loading {
+                div()
+                    .with_animation(
+                        SharedString::from("search-loading-pulse"),
+                        Animation::new(Duration::from_millis(900))
+                            .repeat()
+                            .with_max_fps(20.),
+                        |el, progress| {
+                            let wave = 0.5 - 0.5 * (progress * std::f32::consts::TAU).cos();
+                            el.opacity(0.35 + wave * 0.65)
+                        },
+                    )
+                    .child(Icon::new(IconName::LoaderCircle).size(px(28.)).text_color(p.accent))
+                    .into_any_element()
+            } else {
+                Icon::new(IconName::Search)
+                    .size(px(28.))
+                    .text_color(p.text_tertiary)
+                    .into_any_element()
+            };
             return v_flex()
                 .flex_1()
                 .w_full()
@@ -1093,7 +1115,7 @@ impl LxPureApp {
                 .items_center()
                 .justify_center()
                 .gap(px(8.))
-                .child(Icon::new(IconName::Search).size(px(28.)).text_color(p.text_tertiary))
+                .child(icon_el)
                 .child(
                     div()
                         .text_size(px(15.))
@@ -2050,6 +2072,57 @@ impl LxPureApp {
     // Page 3: Discover (`Destination::Discover`)
     // -----------------------------------------------------------------------
 
+    fn render_discover_skeleton(p: LxPalette) -> AnyElement {
+        let mut grid = h_flex().flex_wrap().gap(px(12.));
+        for idx in 0..6u64 {
+            grid = grid.child(
+                v_flex()
+                    .w(px(176.))
+                    .p(px(10.))
+                    .rounded(px(14.))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.hairline)
+                    .gap(px(8.))
+                    .with_animation(
+                        SharedString::from(format!("disc-skeleton-{idx}")),
+                        Animation::new(Duration::from_millis(1200))
+                            .repeat()
+                            .with_max_fps(18.),
+                        move |el, progress| {
+                            let wave = 0.5 - 0.5 * (progress * std::f32::consts::TAU).cos();
+                            el.opacity(0.45 + wave * 0.45)
+                        },
+                    )
+                    .child(
+                        v_flex()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .size(px(154.))
+                                    .rounded(px(10.))
+                                    .bg(p.surface_elevated),
+                            )
+                            .child(
+                                div()
+                                    .w(px(110.))
+                                    .h(px(13.))
+                                    .rounded(px(6.))
+                                    .bg(p.surface_elevated),
+                            )
+                            .child(
+                                div()
+                                    .w(px(70.))
+                                    .h(px(10.))
+                                    .rounded(px(5.))
+                                    .bg(p.surface_elevated),
+                            ),
+                    ),
+            );
+        }
+        grid.into_any_element()
+    }
+
     pub(crate) fn render_discover_page(
         &self,
         p: LxPalette,
@@ -2073,14 +2146,24 @@ impl LxPureApp {
                 .child(
                     h_flex()
                         .w_full()
-                        .p(px(16.))
-                        .rounded(px(16.))
-                        .bg(p.surface)
+                        .p(px(18.))
+                        .rounded(px(18.))
+                        .bg(linear_gradient(
+                            135.,
+                            linear_color_stop(p.accent_soft, 0.),
+                            linear_color_stop(p.surface, 1.),
+                        ))
                         .border_1()
-                        .border_color(p.hairline)
+                        .border_color(p.accent_border)
                         .items_center()
-                        .gap(px(16.))
-                        .child(render_cover_art(detail_cover.as_deref(), 76., 12.))
+                        .gap(px(18.))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .rounded(px(14.))
+                                .shadow_md()
+                                .child(render_cover_art(detail_cover.as_deref(), 120., 14.)),
+                        )
                         .child(
                             v_flex()
                                 .flex_1()
@@ -2169,6 +2252,8 @@ impl LxPureApp {
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(p.accent_fg)
+                                        .hover(|s| s.opacity(0.88))
+                                        .active(|s| s.opacity(0.75))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             if !play_all.is_empty() {
                                                 this.play_tracks(play_all.clone(), 0, window, cx);
@@ -2196,6 +2281,8 @@ impl LxPureApp {
                                         .gap(px(5.))
                                         .text_size(px(12.))
                                         .text_color(p.text_primary)
+                                        .hover(move |s| s.bg(p.surface_hover).border_color(p.accent_border))
+                                        .active(|s| s.opacity(0.8))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let pid = this
                                                 .library
@@ -2310,6 +2397,7 @@ impl LxPureApp {
         for pl in &self.discover_playlists {
             let pl_src = pl.source;
             let pl_id = pl.id.clone();
+            let pl_group = SharedString::from(format!("hot-card-{}-{}", pl.source.code(), pl.id));
             let cover = pl.cover_url.as_deref().and_then(|u| {
                 self.cover_cache_map
                     .get(u)
@@ -2319,6 +2407,7 @@ impl LxPureApp {
             playlist_grid = playlist_grid.child(
                 v_flex()
                     .id(SharedString::from(format!("hot-pl-{}-{}", pl.source.code(), pl.id)))
+                    .group(pl_group.clone())
                     .w(px(176.))
                     .p(px(10.))
                     .rounded(px(14.))
@@ -2327,15 +2416,70 @@ impl LxPureApp {
                     .border_color(p.hairline)
                     .cursor_pointer()
                     .hover(move |s| s.border_color(p.accent_border).bg(p.surface_elevated))
+                    .active(|s| s.opacity(0.9))
                     .gap(px(8.))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_discover_playlist(pl_src, pl_id.clone(), cx);
                     }))
-                    .child(render_cover_art(cover.as_deref(), 154., 10.))
                     .child(
                         div()
-                            .h(px(34.))
+                            .relative()
+                            .size(px(154.))
+                            .rounded(px(10.))
                             .overflow_hidden()
+                            .child(render_cover_art(cover.as_deref(), 154., 10.))
+                            .when(!pl.play_count.is_empty(), |el| {
+                                el.child(
+                                    h_flex()
+                                        .absolute()
+                                        .top(px(6.))
+                                        .right(px(6.))
+                                        .items_center()
+                                        .gap(px(3.))
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .rounded(px(99.))
+                                        .bg(rgba(0x0000008A))
+                                        .child(
+                                            Icon::new(IconName::Play)
+                                                .size(px(9.5))
+                                                .text_color(rgb(0xFFFFFF)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(0xFFFFFF))
+                                                .child(pl.play_count.clone()),
+                                        ),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .absolute()
+                                    .bottom(px(8.))
+                                    .right(px(8.))
+                                    .size(px(34.))
+                                    .rounded(px(99.))
+                                    .bg(p.accent)
+                                    .shadow_md()
+                                    .opacity(0.)
+                                    .group_hover(pl_group, |s| s.opacity(1.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::new(IconName::Play)
+                                            .size(px(14.))
+                                            .text_color(p.accent_fg),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h(px(36.))
+                            .overflow_hidden()
+                            .line_height(relative(1.3))
                             .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_primary)
@@ -2345,24 +2489,24 @@ impl LxPureApp {
                         h_flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(6.))
                             .text_size(px(11.))
                             .text_color(p.text_tertiary)
-                            .child(if pl.play_count.is_empty() {
-                                div().child(pl.creator.clone()).into_any_element()
-                            } else {
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(3.))
-                                    .child(
-                                        Icon::new(IconName::Play)
-                                            .size(px(10.5))
-                                            .text_color(p.text_tertiary),
-                                    )
-                                    .child(pl.play_count.clone())
-                                    .into_any_element()
-                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .truncate()
+                                    .child(pl.creator.clone()),
+                            )
                             .when(pl.track_count > 0, |el| {
-                                el.child(format!("{} 首", pl.track_count))
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .child(format!("{} 首", pl.track_count)),
+                                )
                             }),
                     ),
             );
@@ -2449,12 +2593,27 @@ impl LxPureApp {
                                                     .bg(p.surface)
                                                     .border_1()
                                                     .border_color(p.hairline)
+                                                    .hover(move |s| {
+                                                        s.bg(p.surface_hover)
+                                                            .border_color(p.accent_border)
+                                                    })
+                                                    .active(|s| s.opacity(0.78))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.))
                                                     .text_size(px(11.5))
                                                     .text_color(p.text_secondary)
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         let src = this.discover_source;
                                                         this.load_discover_overview(src, cx);
                                                     }))
+                                                    .when(self.discover_loading, |el| {
+                                                        el.child(
+                                                            Icon::new(IconName::LoaderCircle)
+                                                                .size(px(12.))
+                                                                .text_color(p.accent),
+                                                        )
+                                                    })
                                                     .child(if self.discover_loading {
                                                         "加载中…"
                                                     } else {
@@ -2463,20 +2622,20 @@ impl LxPureApp {
                                             ),
                                     )
                                     .child(if self.discover_playlists.is_empty() {
-                                        div()
-                                            .p(px(24.))
-                                            .rounded(px(16.))
-                                            .bg(p.surface)
-                                            .border_1()
-                                            .border_color(p.hairline)
-                                            .text_size(px(12.5))
-                                            .text_color(p.text_secondary)
-                                            .child(if self.discover_loading {
-                                                "正在加载热门歌单…"
-                                            } else {
-                                                "点击「刷新」加载当前平台的热门精选歌单"
-                                            })
-                                            .into_any_element()
+                                        if self.discover_loading {
+                                            Self::render_discover_skeleton(p)
+                                        } else {
+                                            div()
+                                                .p(px(24.))
+                                                .rounded(px(16.))
+                                                .bg(p.surface)
+                                                .border_1()
+                                                .border_color(p.hairline)
+                                                .text_size(px(12.5))
+                                                .text_color(p.text_secondary)
+                                                .child("点击「刷新」加载当前平台的热门精选歌单")
+                                                .into_any_element()
+                                        }
                                     } else {
                                         playlist_grid.into_any_element()
                                     }),

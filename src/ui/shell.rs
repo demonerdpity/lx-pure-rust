@@ -455,6 +455,7 @@ pub struct LxPureApp {
     lyric_generation: u64,
 
     pub(crate) destination: Destination,
+    pub(crate) sidebar_collapsed: bool,
     pub(crate) full_player_open: bool,
     pub(crate) full_player_tab: FullPlayerTab,
     pub(crate) sleep_timer: SleepTimer,
@@ -843,6 +844,7 @@ impl LxPureApp {
             resolve_generation: 0,
             lyric_generation: 0,
             destination: Destination::Library,
+            sidebar_collapsed: false,
             full_player_open: false,
             full_player_tab: FullPlayerTab::Split,
             sleep_timer: SleepTimer::Off,
@@ -2623,7 +2625,8 @@ impl LxPureApp {
 
     fn render_title_bar(&self, p: LxPalette, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_max = window.is_maximized();
-        // Frameless title bar where ONLY the middle spacer carries WindowControlArea::Drag,
+        let sidebar_collapsed = self.sidebar_collapsed;
+        // Frameless title bar where ONLY the drag regions carry WindowControlArea::Drag,
         // so the theme toggle and all controls never have clicks swallowed on Windows.
         h_flex()
             .w_full()
@@ -2639,33 +2642,128 @@ impl LxPureApp {
                 h_flex()
                     .flex_shrink_0()
                     .h_full()
-                    .window_control_area(WindowControlArea::Drag)
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(6.))
                     .child(
-                        div()
-                            .size(px(21.))
-                            .rounded(px(6.))
-                            .bg(linear_gradient(
-                                135.,
-                                linear_color_stop(rgb(0x38BDF8), 0.),
-                                linear_color_stop(rgb(0x6366F1), 1.),
-                            ))
-                            .flex()
+                        h_flex()
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag)
                             .items_center()
-                            .justify_center()
+                            .gap(px(8.))
                             .child(
-                                Icon::new(IconName::Music2)
-                                    .size(px(12.))
-                                    .text_color(rgb(0xFFFFFF)),
+                                div()
+                                    .size(px(21.))
+                                    .rounded(px(6.))
+                                    .bg(linear_gradient(
+                                        135.,
+                                        linear_color_stop(rgb(0x38BDF8), 0.),
+                                        linear_color_stop(rgb(0x6366F1), 1.),
+                                    ))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::new(IconName::Music2)
+                                            .size(px(12.))
+                                            .text_color(rgb(0xFFFFFF)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child("轻雪音乐"),
                             ),
                     )
                     .child(
                         div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary)
-                            .child("轻雪音乐"),
+                            .id("titlebar-sidebar-toggle")
+                            .cursor_pointer()
+                            .size(px(26.))
+                            .rounded(px(7.))
+                            .hover(move |s| s.bg(p.surface_hover))
+                            .active(move |s| s.bg(p.surface_elevated))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(if sidebar_collapsed {
+                                    "展开侧边栏"
+                                } else {
+                                    "折叠侧边栏"
+                                })
+                                .build(window, cx)
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sidebar_collapsed = !this.sidebar_collapsed;
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(if sidebar_collapsed {
+                                    IconName::PanelLeftOpen
+                                } else {
+                                    IconName::PanelLeftClose
+                                })
+                                .size(px(14.))
+                                .text_color(p.text_secondary),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .child(
+                div()
+                    .id("titlebar-quick-search")
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .w(px(240.))
+                    .h(px(26.))
+                    .px(px(10.))
+                    .rounded(px(99.))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.hairline)
+                    .hover(move |s| s.border_color(p.accent_border))
+                    .active(|s| s.opacity(0.82))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.full_player_open = false;
+                        this.destination = Destination::Search;
+                        this.focus_global_search_input(window, cx);
+                        cx.notify();
+                    }))
+                    .child(
+                        Icon::new(IconName::Search)
+                            .size(px(12.))
+                            .text_color(p.text_tertiary),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(p.text_tertiary)
+                            .child("搜索歌曲、歌手或专辑..."),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(5.))
+                            .rounded(px(4.))
+                            .bg(p.surface_elevated)
+                            .text_size(px(10.))
+                            .text_color(p.text_secondary)
+                            .child("Ctrl+F"),
                     ),
             )
             .child(
@@ -2779,16 +2877,22 @@ impl LxPureApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let selected = self.destination == dest;
+        let collapsed = self.sidebar_collapsed;
+        let label_for_tip = label.clone();
         let id = SharedString::from(format!("nav-{dest:?}"));
         h_flex()
             .id(id)
             .w_full()
             .h(px(34.))
             .px(px(10.))
+            .when(collapsed, |el| el.px(px(0.)).justify_center())
             .rounded(px(10.))
             .cursor_pointer()
             .items_center()
             .gap(px(10.))
+            .when(collapsed, move |el| {
+                el.tooltip(move |window, cx| Tooltip::new(label_for_tip.clone()).build(window, cx))
+            })
             .when(selected, |el| {
                 el.bg(p.accent_soft)
                     .border_1()
@@ -2837,38 +2941,40 @@ impl LxPureApp {
                     .size(px(15.))
                     .text_color(if selected { p.accent } else { p.text_secondary }),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .truncate()
-                    .text_size(px(13.))
-                    .font_weight(if selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if selected {
-                        p.text_primary
-                    } else {
-                        p.text_secondary
-                    })
-                    .child(label),
-            )
-            .when_some(badge, |el, text| {
+            .when(!collapsed, |el| {
                 el.child(
                     div()
-                        .flex_shrink_0()
-                        .px(px(6.))
-                        .py(px(1.))
-                        .rounded(px(99.))
-                        .bg(if selected { p.accent_soft } else { p.surface_elevated })
-                        .text_size(px(10.5))
-                        .text_color(if selected { p.accent } else { p.text_tertiary })
-                        .child(text),
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .truncate()
+                        .text_size(px(13.))
+                        .font_weight(if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if selected {
+                            p.text_primary
+                        } else {
+                            p.text_secondary
+                        })
+                        .child(label),
                 )
+                .when_some(badge, |el, text| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(99.))
+                            .bg(if selected { p.accent_soft } else { p.surface_elevated })
+                            .text_size(px(10.5))
+                            .text_color(if selected { p.accent } else { p.text_tertiary })
+                            .child(text),
+                    )
+                })
             })
     }
 
@@ -3029,126 +3135,133 @@ impl LxPureApp {
             );
         }
 
+        let collapsed = self.sidebar_collapsed;
         v_flex()
-            .w(px(228.))
+            .w(px(if collapsed { 62. } else { 228. }))
             .h_full()
             .flex_shrink_0()
             .bg(p.sidebar)
             .border_r_1()
             .border_color(p.hairline)
-            .p(px(10.))
+            .p(px(if collapsed { 8. } else { 10. }))
             .justify_between()
             .child(
                 v_flex()
                     .flex_1()
                     .min_h_0()
                     .gap(px(2.))
-                    .child(Self::render_group_label(p, "浏览"))
+                    .when(!collapsed, |el| {
+                        el.child(Self::render_group_label(p, "浏览"))
+                    })
                     .child(self.render_sidebar_item(p, Destination::Library, IconName::Disc3, "音乐库".into(), None, cx))
                     .child(self.render_sidebar_item(p, Destination::Discover, IconName::Compass, "发现".into(), None, cx))
                     .child(self.render_sidebar_item(p, Destination::Search, IconName::Search, "搜索".into(), None, cx))
-                    .child(Self::render_group_label(p, "我的音乐"))
+                    .when(!collapsed, |el| {
+                        el.child(Self::render_group_label(p, "我的音乐"))
+                    })
                     .child(self.render_sidebar_item(p, Destination::Favorites, IconName::Heart, "我喜欢的".into(), fav_badge, cx))
                     .child(self.render_sidebar_item(p, Destination::LocalMusic, IconName::FolderOpen, "本地音乐".into(), local_badge, cx))
                     .child(self.render_sidebar_item(p, Destination::Downloads, IconName::Download, "离线下载".into(), dl_badge, cx))
                     .child(self.render_sidebar_item(p, Destination::Recent, IconName::AudioLines, "最近播放".into(), recent_badge, cx))
                     .child(self.render_sidebar_item(p, Destination::KaraokePlaylist, IconName::MicVocal, "卡拉OK歌单".into(), karaoke_badge, cx))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .pr(px(4.))
-                            .child(Self::render_group_label(p, "我的歌单"))
-                            .child(
-                                div()
-                                    .id("sidebar-add-playlist")
-                                    .cursor_pointer()
-                                    .size(px(22.))
-                                    .rounded(px(6.))
-                                    .hover(move |s| s.bg(p.surface_hover))
-                                    .active(move |s| s.bg(p.surface_elevated))
-                                    .tooltip(|window, cx| Tooltip::new("新建歌单").build(window, cx))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.creating_playlist = !this.creating_playlist;
-                                        cx.notify();
-                                    }))
-                                    .child(Icon::new(IconName::Plus).size(px(13.)).text_color(p.text_secondary)),
-                            ),
-                    )
-                    .when(self.creating_playlist, |el| {
+                    .when(!collapsed, |el| {
                         el.child(
-                            v_flex()
-                                .p(px(8.))
-                                .my(px(4.))
-                                .rounded(px(10.))
-                                .bg(p.surface)
-                                .border_1()
-                                .border_color(p.accent_border)
-                                .gap(px(6.))
-                                .child(Input::new(&self.new_playlist_input))
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .pr(px(4.))
+                                .child(Self::render_group_label(p, "我的歌单"))
                                 .child(
-                                    h_flex()
-                                        .justify_end()
-                                        .gap(px(6.))
-                                        .child(
-                                            div()
-                                                .id("cancel-create-pl")
-                                                .cursor_pointer()
-                                                .px(px(8.))
-                                                .py(px(3.))
-                                                .rounded(px(6.))
-                                                .text_size(px(11.5))
-                                                .text_color(p.text_secondary)
-                                                .hover(move |s| s.bg(p.surface_hover))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.creating_playlist = false;
-                                                    cx.notify();
-                                                }))
-                                                .child("取消"),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("confirm-create-pl")
-                                                .cursor_pointer()
-                                                .px(px(10.))
-                                                .py(px(3.))
-                                                .rounded(px(6.))
-                                                .bg(p.accent)
-                                                .text_size(px(11.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(p.accent_fg)
-                                                .hover(|s| s.opacity(0.88))
-                                                .active(|s| s.opacity(0.75))
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.confirm_create_playlist(window, cx);
-                                                }))
-                                                .child("创建"),
-                                        ),
+                                    div()
+                                        .id("sidebar-add-playlist")
+                                        .cursor_pointer()
+                                        .size(px(22.))
+                                        .rounded(px(6.))
+                                        .hover(move |s| s.bg(p.surface_hover))
+                                        .active(move |s| s.bg(p.surface_elevated))
+                                        .tooltip(|window, cx| Tooltip::new("新建歌单").build(window, cx))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.creating_playlist = !this.creating_playlist;
+                                            cx.notify();
+                                        }))
+                                        .child(Icon::new(IconName::Plus).size(px(13.)).text_color(p.text_secondary)),
                                 ),
                         )
-                    })
-                    .child(
-                        div()
-                            .id("sidebar-playlists-scroll")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .child(if self.library.playlists.is_empty() {
-                                div()
-                                    .px(px(10.))
-                                    .py(px(6.))
-                                    .text_size(px(12.))
-                                    .text_color(p.text_tertiary)
-                                    .child("点右上角 + 新建歌单")
-                                    .into_any_element()
-                            } else {
-                                playlist_rows.into_any_element()
-                            }),
-                    ),
+                        .when(self.creating_playlist, |el| {
+                            el.child(
+                                v_flex()
+                                    .p(px(8.))
+                                    .my(px(4.))
+                                    .rounded(px(10.))
+                                    .bg(p.surface)
+                                    .border_1()
+                                    .border_color(p.accent_border)
+                                    .gap(px(6.))
+                                    .child(Input::new(&self.new_playlist_input))
+                                    .child(
+                                        h_flex()
+                                            .justify_end()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .id("cancel-create-pl")
+                                                    .cursor_pointer()
+                                                    .px(px(8.))
+                                                    .py(px(3.))
+                                                    .rounded(px(6.))
+                                                    .text_size(px(11.5))
+                                                    .text_color(p.text_secondary)
+                                                    .hover(move |s| s.bg(p.surface_hover))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.creating_playlist = false;
+                                                        cx.notify();
+                                                    }))
+                                                    .child("取消"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("confirm-create-pl")
+                                                    .cursor_pointer()
+                                                    .px(px(10.))
+                                                    .py(px(3.))
+                                                    .rounded(px(6.))
+                                                    .bg(p.accent)
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.accent_fg)
+                                                    .hover(|s| s.opacity(0.88))
+                                                    .active(|s| s.opacity(0.75))
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.confirm_create_playlist(window, cx);
+                                                    }))
+                                                    .child("创建"),
+                                            ),
+                                    ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("sidebar-playlists-scroll")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .child(if self.library.playlists.is_empty() {
+                                    div()
+                                        .px(px(10.))
+                                        .py(px(6.))
+                                        .text_size(px(12.))
+                                        .text_color(p.text_tertiary)
+                                        .child("点右上角 + 新建歌单")
+                                        .into_any_element()
+                                } else {
+                                    playlist_rows.into_any_element()
+                                }),
+                        )
+                    }),
             )
             .child(
                 v_flex()
@@ -3158,7 +3271,7 @@ impl LxPureApp {
                     .border_color(p.hairline)
                     .child(self.render_sidebar_item(p, Destination::Sources, IconName::Zap, "音源".into(), sources_badge, cx))
                     .child(self.render_sidebar_item(p, Destination::Settings, IconName::Settings, "设置".into(), None, cx))
-                    .when(!engine_ok, |el| {
+                    .when(!collapsed && !engine_ok, |el| {
                         el.child(
                             h_flex()
                                 .mt(px(6.))
@@ -3188,12 +3301,36 @@ impl LxPureApp {
         title: &'static str,
         value: String,
         detail: String,
+        cover: Option<String>,
         dest: Option<Destination>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let id = SharedString::from(format!("stat-{title}"));
+        let card_group = SharedString::from(format!("stat-card-{title}"));
+        let visual: AnyElement = if let Some(path) = cover {
+            div()
+                .flex_shrink_0()
+                .rounded(px(10.))
+                .shadow_md()
+                .child(render_cover_art(Some(path.as_str()), 46., 10.))
+                .into_any_element()
+        } else {
+            div()
+                .flex_shrink_0()
+                .size(px(46.))
+                .rounded(px(10.))
+                .bg(p.accent_soft)
+                .border_1()
+                .border_color(p.accent_border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(Icon::new(icon).size(px(20.)).text_color(p.accent))
+                .into_any_element()
+        };
         v_flex()
             .id(id)
+            .group(card_group.clone())
             .flex_1()
             .p(px(16.))
             .rounded(px(16.))
@@ -3201,7 +3338,9 @@ impl LxPureApp {
             .border_1()
             .border_color(p.hairline)
             .when(dest.is_some(), |el| {
-                el.cursor_pointer().hover(move |s| s.border_color(p.accent_border))
+                el.cursor_pointer()
+                    .hover(move |s| s.bg(p.surface_elevated).border_color(p.accent_border))
+                    .active(|s| s.opacity(0.86))
             })
             .when_some(dest, |el, target| {
                 el.on_click(cx.listener(move |this, _, _, cx| {
@@ -3212,24 +3351,34 @@ impl LxPureApp {
             .gap(px(10.))
             .child(
                 h_flex()
+                    .w_full()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.))
                     .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text_secondary)
-                            .child(title),
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(visual)
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_secondary)
+                                    .child(title),
+                            ),
                     )
                     .child(
                         div()
-                            .size(px(28.))
-                            .rounded(px(8.))
-                            .bg(p.accent_soft)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(Icon::new(icon).size(px(14.)).text_color(p.accent)),
+                            .text_color(p.text_tertiary)
+                            .group_hover(card_group, move |s| s.text_color(p.accent))
+                            .child(Icon::new(IconName::ChevronRight).size(px(14.))),
                     ),
             )
             .child(
@@ -3534,7 +3683,8 @@ impl LxPureApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if view.display.is_empty() {
-            let (title, hint) = if !view.queue.is_empty() {
+            let has_query = !view.queue.is_empty();
+            let (title, hint) = if has_query {
                 (
                     "未找到匹配的曲目",
                     "换个关键词试试，或点击「清空搜索」恢复完整列表",
@@ -3542,6 +3692,7 @@ impl LxPureApp {
             } else {
                 (empty_title, empty_hint)
             };
+            let show_add_folder_cta = !has_query && matches!(prefix, "lib" | "local");
             return v_flex()
                 .flex_1()
                 .w_full()
@@ -3566,6 +3717,35 @@ impl LxPureApp {
                         .text_color(p.text_secondary)
                         .child(hint),
                 )
+                .when(show_add_folder_cta, |el| {
+                    el.child(
+                        div()
+                            .id(SharedString::from(format!("{prefix}-empty-add-folder")))
+                            .mt(px(6.))
+                            .cursor_pointer()
+                            .px(px(14.))
+                            .py(px(7.))
+                            .rounded(px(99.))
+                            .bg(p.accent)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.accent_fg)
+                            .hover(|s| s.opacity(0.88))
+                            .active(|s| s.opacity(0.75))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pick_and_add_local_folder(cx);
+                            }))
+                            .child(
+                                Icon::new(IconName::FolderPlus)
+                                    .size(px(14.))
+                                    .text_color(p.accent_fg),
+                            )
+                            .child("添加本地文件夹"),
+                    )
+                })
                 .into_any_element();
         }
 
@@ -4831,6 +5011,21 @@ impl LxPureApp {
                 } else {
                     self.library.recent.iter().take(100).cloned().collect()
                 };
+                let local_cover = self
+                    .library
+                    .local_tracks
+                    .first()
+                    .and_then(|track| self.resolved_cover_for(track));
+                let fav_cover = self
+                    .library
+                    .favorites
+                    .first()
+                    .and_then(|track| self.resolved_cover_for(track));
+                let recent_cover = self
+                    .library
+                    .recent
+                    .first()
+                    .and_then(|track| self.resolved_cover_for(track));
                 let view = self.build_track_view(&full, "");
                 container = container
                     .child(
@@ -4843,6 +5038,7 @@ impl LxPureApp {
                                 "本地音乐",
                                 format!("{} 首", self.library.local_tracks.len()),
                                 format!("{} 个已导入文件夹", self.library.local_folders.len()),
+                                local_cover,
                                 Some(Destination::LocalMusic),
                                 cx,
                             ))
@@ -4852,6 +5048,7 @@ impl LxPureApp {
                                 "我喜欢的",
                                 format!("{} 首", self.library.favorites.len()),
                                 "点击进入红心收藏列表".to_string(),
+                                fav_cover,
                                 Some(Destination::Favorites),
                                 cx,
                             ))
@@ -4861,6 +5058,7 @@ impl LxPureApp {
                                 "自建歌单",
                                 format!("{} 个", self.library.playlists.len()),
                                 format!("最近播放 {} 首", self.library.recent.len()),
+                                recent_cover,
                                 Some(Destination::Recent),
                                 cx,
                             )),
@@ -7534,12 +7732,29 @@ impl LxPureApp {
             .into_any_element()
     }
 
-    fn render_floating_toast(&self, p: LxPalette) -> Option<AnyElement> {
+    fn render_floating_toast(&self, p: LxPalette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let msg = self.status_toast.as_ref()?;
+        let is_error = ["失败", "错误", "无法", "未找到", "异常", "超时", "不存在"]
+            .iter()
+            .any(|hint| msg.contains(hint));
+        let is_success = !is_error
+            && [
+                "成功", "已保存", "已加入", "已收藏", "已复制", "已切换", "已删除", "已移出",
+                "已更新", "已启用", "已开启", "已完成",
+            ]
+            .iter()
+            .any(|hint| msg.contains(hint));
+        let (icon, tint, border) = if is_error {
+            (IconName::CircleAlert, p.danger, p.danger.opacity(0.6))
+        } else if is_success {
+            (IconName::CircleCheck, p.success, p.success.opacity(0.6))
+        } else {
+            (IconName::Info, p.accent, p.accent_border)
+        };
         Some(
-            div()
+            h_flex()
                 .absolute()
-                .right(px(20.))
+                .right(px(if self.queue_drawer_open { 320. } else { 20. }))
                 .bottom(px(90.))
                 .max_w(px(420.))
                 .px(px(14.))
@@ -7547,12 +7762,42 @@ impl LxPureApp {
                 .rounded(px(12.))
                 .bg(p.surface_elevated)
                 .border_1()
-                .border_color(p.accent_border)
+                .border_color(border)
                 .shadow_md()
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.text_primary)
-                .child(msg.clone())
+                .items_center()
+                .gap(px(8.))
+                .child(Icon::new(icon).size(px(15.)).text_color(tint))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(p.text_primary)
+                        .child(msg.clone()),
+                )
+                .child(
+                    div()
+                        .id("toast-close-btn")
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .size(px(20.))
+                        .rounded(px(6.))
+                        .hover(move |s| s.bg(p.surface_hover))
+                        .active(|s| s.opacity(0.7))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.status_toast = None;
+                            cx.notify();
+                        }))
+                        .child(
+                            Icon::new(IconName::X)
+                                .size(px(11.))
+                                .text_color(p.text_secondary),
+                        ),
+                )
                 .into_any_element(),
         )
     }
@@ -7633,7 +7878,7 @@ impl Render for LxPureApp {
                     .child(self.render_player_bar(p, window, cx))
                     .into_any_element()
             })
-            .when_some(self.render_floating_toast(p), |el, toast| el.child(toast))
+            .when_some(self.render_floating_toast(p, cx), |el, toast| el.child(toast))
             .when_some(self.render_context_menu(p, window, cx), |el, menu| {
                 el.child(menu)
             })
