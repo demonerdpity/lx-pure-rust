@@ -1,14 +1,15 @@
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ObjectFit, ParentElement, Rgba, SharedString, StatefulInteractiveElement, Styled,
-    StyledImage, Window, WindowControlArea, div, img, linear_color_stop, linear_gradient,
-    prelude::FluentBuilder as _, px, rgb, rgba, uniform_list,
+    Animation, AnimationExt, AnyElement, BoxShadow, ClickEvent, Context, Div, FontWeight,
+    InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Rgba, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, Window, WindowControlArea, div, img,
+    linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, relative, rgb, rgba,
+    uniform_list,
 };
-use gpui_component::{Icon, h_flex, slider::Slider, v_flex};
+use gpui_component::{Icon, h_flex, slider::Slider, tooltip::Tooltip, v_flex};
 use gpui_kit_assets::IconName;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::core::lyrics::{extract_lyric_credits, split_artists};
 use crate::core::models::{AudioQuality, LyricLine, LyricWord, MusicSource, PlayMode, Track};
@@ -121,6 +122,72 @@ fn ambient_rgba(rgb24: u32, alpha: u8) -> Rgba {
     rgba(((rgb24 & 0x00FF_FFFF) << 8) | u32::from(alpha))
 }
 
+/// Soft contact shadow + album-accent ambient glow following playback state.
+fn cover_ambient_shadow(accent_rgb: u32, is_playing: bool) -> Vec<BoxShadow> {
+    vec![
+        BoxShadow::new(px(0.), px(18.), rgba(0x00000080).into())
+            .blur_radius(px(36.))
+            .spread_radius(px(-4.)),
+        BoxShadow::new(
+            px(0.),
+            px(12.),
+            ambient_rgba(accent_rgb, if is_playing { 0x42 } else { 0x22 }).into(),
+        )
+        .blur_radius(px(46.))
+        .spread_radius(px(2.)),
+    ]
+}
+
+/// Slow breathing diagonal sheen for the fluid ambience (GPU linear gradient only).
+fn fluid_sheen_layer(
+    id: &'static str,
+    seconds: u64,
+    base_angle: f32,
+    start: Rgba,
+    end: Rgba,
+    end_stop: f32,
+    inverted: bool,
+    is_playing: bool,
+) -> AnyElement {
+    if !is_playing {
+        return div()
+            .absolute()
+            .inset_0()
+            .bg(linear_gradient(
+                base_angle,
+                linear_color_stop(start, 0.),
+                linear_color_stop(end, end_stop),
+            ))
+            .into_any_element();
+    }
+    div()
+        .absolute()
+        .inset_0()
+        .bg(linear_gradient(
+            base_angle,
+            linear_color_stop(start, 0.),
+            linear_color_stop(end, end_stop),
+        ))
+        .with_animation(
+            id,
+            Animation::new(Duration::from_secs(seconds))
+                .repeat()
+                .with_max_fps(18.),
+            move |el, progress| {
+                let mut wave = (progress * std::f32::consts::TAU).sin();
+                if inverted {
+                    wave = -wave;
+                }
+                el.opacity(0.775 + wave * 0.225).bg(linear_gradient(
+                    base_angle + wave * 25.,
+                    linear_color_stop(start, 0.),
+                    linear_color_stop(end, end_stop),
+                ))
+            },
+        )
+        .into_any_element()
+}
+
 fn glass_card() -> Div {
     v_flex()
         .w_full()
@@ -148,12 +215,18 @@ fn section_header(icon: IconName, title: &'static str) -> Div {
 
 fn mode_pill_button(
     id: &'static str,
+    icon: IconName,
     label: &'static str,
     tab: FullPlayerTab,
     active_tab: FullPlayerTab,
     cx: &mut Context<LxPureApp>,
 ) -> impl IntoElement {
     let active = tab == active_tab;
+    let icon_color = if active {
+        rgb(0xFFFFFF)
+    } else {
+        rgba(0xFFFFFF9E)
+    };
     div()
         .id(id)
         .cursor_pointer()
@@ -175,10 +248,17 @@ fn mode_pill_button(
         .when(!active, |el| {
             el.hover(|s| s.bg(rgba(0xFFFFFF16)).text_color(rgb(0xFFFFFF)))
         })
+        .active(|s| s.opacity(0.82))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.set_full_player_tab(tab, cx);
         }))
-        .child(label)
+        .child(
+            h_flex()
+                .items_center()
+                .gap(px(5.))
+                .child(Icon::new(icon).size(px(13.5)).text_color(icon_color))
+                .child(label),
+        )
 }
 
 fn utility_icon_button(
@@ -208,6 +288,8 @@ fn utility_icon_button(
             rgba(0xFFFFFF14)
         })
         .hover(|s| s.bg(rgba(0xFFFFFF22)).border_color(rgba(0xFFFFFF34)))
+        .active(|s| s.opacity(0.82))
+        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
         .items_center()
         .gap(px(5.))
         .on_click(cx.listener(on_click))
@@ -251,6 +333,13 @@ fn lyric_mini_btn(
             rgba(0xFFFFFF16)
         })
         .hover(|s| s.bg(rgba(0xFFFFFF22)).text_color(rgb(0xFFFFFF)))
+        .active(|s| s.opacity(0.82))
+        .tooltip({
+            let tooltip_label = label.clone();
+            move |window, cx| {
+                Tooltip::new(SharedString::from(tooltip_label.clone())).build(window, cx)
+            }
+        })
         .text_size(px(11.))
         .font_weight(if active {
             FontWeight::SEMIBOLD
@@ -266,17 +355,17 @@ fn lyric_mini_btn(
         .child(label)
 }
 
-/// Word-by-word karaoke sweep matching original `FullPlayerScreen.kt` (0.48 -> 1.0 alpha).
+/// Word-by-word karaoke sweep matching original `FullPlayerScreen.kt` (0.30 -> 1.0 alpha).
 fn lyric_word_color(eff_pos_ms: u64, word: &LyricWord) -> Rgba {
     if eff_pos_ms < word.start_ms {
-        return rgba(0xFFFFFF7A);
+        return rgba(0xFFFFFF4C);
     }
     if word.duration_ms == 0 {
         return rgb(0xFFFFFF);
     }
     let progress =
         ((eff_pos_ms - word.start_ms) as f32 / word.duration_ms as f32).clamp(0.0, 1.0);
-    let alpha = 0x7A + ((0xFFu32 - 0x7A) as f32 * progress) as u32;
+    let alpha = 0x4C + ((0xFFu32 - 0x4C) as f32 * progress) as u32;
     rgba(0xFFFF_FF00 | alpha)
 }
 
@@ -342,6 +431,8 @@ fn render_top_bar(
                 .border_1()
                 .border_color(rgba(0xFFFFFF20))
                 .hover(|s| s.bg(rgba(0xFFFFFF26)).border_color(rgba(0xFFFFFF38)))
+                .active(|s| s.opacity(0.82))
+                .tooltip(|window, cx| Tooltip::new("收起全屏播放").build(window, cx))
                 .flex()
                 .items_center()
                 .gap(px(5.))
@@ -378,6 +469,7 @@ fn render_top_bar(
                 .border_color(rgba(0xFFFFFF1E))
                 .child(mode_pill_button(
                     "full-tab-split",
+                    IconName::ScrollText,
                     "双栏",
                     FullPlayerTab::Split,
                     active_tab,
@@ -385,6 +477,7 @@ fn render_top_bar(
                 ))
                 .child(mode_pill_button(
                     "full-tab-cover",
+                    IconName::Disc3,
                     "封面",
                     FullPlayerTab::Cover,
                     active_tab,
@@ -392,6 +485,7 @@ fn render_top_bar(
                 ))
                 .child(mode_pill_button(
                     "full-tab-info",
+                    IconName::User,
                     "专辑/作者",
                     FullPlayerTab::AlbumArtist,
                     active_tab,
@@ -423,6 +517,10 @@ fn render_top_bar(
                         .border_1()
                         .border_color(rgba(0xFFFFFF24))
                         .hover(|s| s.bg(rgba(0xFFFFFF28)).border_color(rgba(0xFFFFFF3C)))
+                        .active(|s| s.opacity(0.82))
+                        .tooltip(|window, cx| {
+                            Tooltip::new("切换音质与音源").build(window, cx)
+                        })
                         .flex()
                         .items_center()
                         .gap(px(5.))
@@ -452,6 +550,8 @@ fn render_top_bar(
                         .border_1()
                         .border_color(rgba(0xFFFFFF26))
                         .hover(|s| s.bg(rgba(0xFFFFFF2A)).border_color(rgba(0xFFFFFF40)))
+                        .active(|s| s.opacity(0.82))
+                        .tooltip(|window, cx| Tooltip::new("进入 K 歌模式").build(window, cx))
                         .flex()
                         .items_center()
                         .gap(px(4.))
@@ -484,6 +584,8 @@ fn render_top_bar(
                             rgba(0xFFFFFF20)
                         })
                         .hover(|s| s.bg(rgba(0xFFFFFF26)))
+                        .active(|s| s.opacity(0.82))
+                        .tooltip(|window, cx| Tooltip::new("睡眠定时").build(window, cx))
                         .flex()
                         .items_center()
                         .gap(px(4.))
@@ -808,6 +910,8 @@ fn render_split_left(
 ) -> impl IntoElement {
     let snap = app.snapshot();
     let track = snap.current_track.as_ref();
+    let is_playing = snap.is_playing;
+    let ambient = app.ambient_colors();
     let is_fav = track.is_some_and(|t| app.is_favorite(&t.id));
     let title_text = track
         .map(|t| t.title.clone())
@@ -816,6 +920,11 @@ fn render_split_left(
     let col_w = if compact { 320. } else { 420. };
     let desired_cover: f32 = if compact { 250. } else { 352. };
     let cover_sz = desired_cover.min((vp_h - 380.).clamp(180., desired_cover));
+    let inner_cover_sz = if is_playing {
+        cover_sz
+    } else {
+        (cover_sz * 0.93).round()
+    };
 
     v_flex()
         .w(px(col_w))
@@ -828,14 +937,27 @@ fn render_split_left(
         .child(
             h_flex().w_full().justify_center().child(
                 div()
-                    .id("full-split-cover")
-                    .cursor_pointer()
-                    .rounded(px(22.))
-                    .shadow_2xl()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_full_player_tab(FullPlayerTab::Cover, cx);
-                    }))
-                    .child(render_cover_art(cover, cover_sz, 22.)),
+                    .size(px(cover_sz))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("full-split-cover")
+                            .cursor_pointer()
+                            .rounded(px(22.))
+                            .border_1()
+                            .border_color(rgba(0xFFFFFF22))
+                            .shadow(cover_ambient_shadow(ambient.accent_rgb, is_playing))
+                            .active(|s| s.opacity(0.9))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("点击切换封面专注模式").build(window, cx)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.set_full_player_tab(FullPlayerTab::Cover, cx);
+                            }))
+                            .child(render_cover_art(cover, inner_cover_sz, 22.)),
+                    ),
             ),
         )
         // Title + Artist/Album + Favorite Heart on the right (exact original layout!)
@@ -1012,12 +1134,28 @@ fn render_lyrics_stage(
 
     let eff_pos = app.effective_lyric_position_ms();
     let active_idx = lyrics.active_index_at(eff_pos);
+    let is_playing = app.snapshot().is_playing;
     let font_scale = app.lyric_font_scale();
     let align_center = app.lyric_align_center();
     let show_translation = app.show_translation_lyrics();
     let has_translation = lyrics.has_translation;
     let manual_paused = app.is_lyric_manual_paused();
     let offset_ms = app.current_lyric_offset_ms();
+
+    let prelude = active_idx.is_none() && !lyrics.lines.is_empty();
+    let long_interlude = active_idx.is_some_and(|i| {
+        let Some(cur) = lyrics.lines.get(i) else {
+            return false;
+        };
+        let Some(next) = lyrics.lines.get(i + 1) else {
+            return false;
+        };
+        let into = eff_pos.saturating_sub(cur.time_ms);
+        let until_next = next.time_ms.saturating_sub(eff_pos);
+        let gap = next.time_ms.saturating_sub(cur.time_ms);
+        into > 3500 && until_next >= 2000 && gap >= 8000
+    });
+    let show_interlude_dots = is_playing && (prelude || long_interlude);
 
     // Generous, expressive Apple Music / original LX Pure Desktop typography!
     let active_size = match font_scale {
@@ -1031,12 +1169,12 @@ fn render_lyrics_stage(
         _ => 25.,
     };
     let row_h = match (show_translation && has_translation, font_scale) {
-        (true, 2) => 112.,
-        (true, 1) => 96.,
-        (true, _) => 84.,
-        (false, 2) => 92.,
-        (false, 1) => 78.,
-        (false, _) => 68.,
+        (true, 2) => 136.,
+        (true, 1) => 116.,
+        (true, _) => 102.,
+        (false, 2) => 110.,
+        (false, 1) => 94.,
+        (false, _) => 82.,
     };
 
     let lines_arc: Arc<Vec<LyricLine>> = Arc::new(lyrics.lines.clone());
@@ -1059,11 +1197,11 @@ fn render_lyrics_stage(
                 } else if manual_paused {
                     rgba(0xFFFFFFB8)
                 } else if dist == 1 {
-                    rgba(0xFFFFFF92)
+                    rgba(0xFFFFFF78)
                 } else if dist == 2 {
-                    rgba(0xFFFFFF5E)
+                    rgba(0xFFFFFF46)
                 } else {
-                    rgba(0xFFFFFF3A)
+                    rgba(0xFFFFFF26)
                 };
                 let group_name = SharedString::from(format!("lyric-row-{idx}"));
                 let row_id = SharedString::from(format!("full-lyric-line-{idx}"));
@@ -1080,7 +1218,8 @@ fn render_lyrics_stage(
                         words_row = words_row.child(
                             div()
                                 .text_size(px(active_size))
-                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .line_height(relative(1.26))
+                                .font_weight(FontWeight::BOLD)
                                 .text_color(color)
                                 .child(word.text.clone()),
                         );
@@ -1091,10 +1230,13 @@ fn render_lyrics_stage(
                         .w_full()
                         .when(align_center, |el| el.text_center())
                         .text_size(px(if is_active { active_size } else { inactive_size }))
+                        .line_height(relative(1.26))
                         .font_weight(if is_active {
-                            FontWeight::EXTRA_BOLD
-                        } else {
                             FontWeight::BOLD
+                        } else if dist == 1 {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
                         })
                         .text_color(row_text_color)
                         .when(!is_active, |el| {
@@ -1112,6 +1254,7 @@ fn render_lyrics_stage(
                             .w_full()
                             .when(align_center, |el| el.text_center())
                             .text_size(px(if is_active { 16. } else { 14. }))
+                            .line_height(relative(1.32))
                             .font_weight(if is_active {
                                 FontWeight::MEDIUM
                             } else {
@@ -1241,6 +1384,44 @@ fn render_lyrics_stage(
                             linear_color_stop(bottom_fade_solid, 1.),
                         )),
                 )
+                // Apple Music style 3-dot breathing indicator during prelude / long interlude
+                .when(show_interlude_dots, |el| {
+                    let mut dots = h_flex()
+                        .absolute()
+                        .top(px(14.))
+                        .left_0()
+                        .right_0()
+                        .justify_center()
+                        .items_center()
+                        .gap(px(7.));
+                    for dot in 0..3u32 {
+                        let phase = dot as f32 * std::f32::consts::TAU / 3.;
+                        dots = dots.child(
+                            div()
+                                .size(px(7.))
+                                .rounded(px(99.))
+                                .bg(rgb(0xFFFFFF))
+                                .opacity(0.28)
+                                .with_animation(
+                                    SharedString::from(format!(
+                                        "full-lyric-interlude-dot-{dot}"
+                                    )),
+                                    Animation::new(Duration::from_millis(1400))
+                                        .repeat()
+                                        .with_max_fps(20.),
+                                    move |el, progress| {
+                                        let wave = ((progress * std::f32::consts::TAU)
+                                            + phase)
+                                            .sin()
+                                            * 0.5
+                                            + 0.5;
+                                        el.opacity(0.28 + wave * (0.95 - 0.28))
+                                    },
+                                ),
+                        );
+                    }
+                    el.child(dots)
+                })
                 .when(manual_paused, |el| {
                     el.child(
                         div()
@@ -1405,6 +1586,8 @@ fn render_cover_focus_view(
 ) -> AnyElement {
     let snap = app.snapshot();
     let track = snap.current_track.as_ref();
+    let is_playing = snap.is_playing;
+    let ambient = app.ambient_colors();
     let is_fav = track.is_some_and(|t| app.is_favorite(&t.id));
     let lyrics = app.current_lyrics();
     let eff_pos = app.effective_lyric_position_ms();
@@ -1414,7 +1597,12 @@ fn render_cover_focus_view(
         .map(|l| l.text.clone())
         .unwrap_or_else(|| "点击封面切换双栏歌词".to_string());
 
-    let art_sz = (vp_h - 330.).clamp(210., 396.);
+    let art_sz = (vp_h - 390.).clamp(190., 360.);
+    let inner_art_sz = if is_playing {
+        art_sz
+    } else {
+        (art_sz * 0.93).round()
+    };
     let title_text = track
         .map(|t| t.title.clone())
         .unwrap_or_else(|| "轻雪音乐 · 暂未播放".to_string());
@@ -1431,14 +1619,27 @@ fn render_cover_focus_view(
         .pb(px(24.))
         .child(
             div()
-                .id("full-cover-focus-art")
-                .cursor_pointer()
-                .rounded(px(24.))
-                .shadow_2xl()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.set_full_player_tab(FullPlayerTab::Split, cx);
-                }))
-                .child(render_cover_art(cover, art_sz, 24.)),
+                .size(px(art_sz))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .id("full-cover-focus-art")
+                        .cursor_pointer()
+                        .rounded(px(24.))
+                        .border_1()
+                        .border_color(rgba(0xFFFFFF22))
+                        .shadow(cover_ambient_shadow(ambient.accent_rgb, is_playing))
+                        .active(|s| s.opacity(0.9))
+                        .tooltip(|window, cx| {
+                            Tooltip::new("点击返回双栏歌词").build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.set_full_player_tab(FullPlayerTab::Split, cx);
+                        }))
+                        .child(render_cover_art(cover, inner_art_sz, 24.)),
+                ),
         )
         .child(
             div()
@@ -1537,7 +1738,8 @@ fn render_cover_focus_view(
                         ),
                 )
                 .child(render_progress_section(app))
-                .child(render_core_transport(app, cx)),
+                .child(render_core_transport(app, cx))
+                .child(render_utility_and_volume(app, cx)),
         )
         .into_any_element()
 }
@@ -1673,11 +1875,13 @@ fn render_album_artist_view(app: &LxPureApp, cx: &mut Context<LxPureApp>) -> Any
         for (i, artist) in artists.iter().enumerate() {
             let name = artist.clone();
             let click_name = artist.clone();
-            let initial = name
-                .chars()
-                .next()
-                .map(|c| c.to_uppercase().to_string())
-                .unwrap_or_else(|| "♪".to_string());
+            let initial_el: AnyElement = match name.chars().next() {
+                Some(c) => c.to_uppercase().to_string().into_any_element(),
+                None => Icon::new(IconName::Music2)
+                    .size(px(15.))
+                    .text_color(rgb(0xFFFFFF))
+                    .into_any_element(),
+            };
             artists_card = artists_card.child(
                 h_flex()
                     .id(SharedString::from(format!("full-info-artist-{i}")))
@@ -1714,7 +1918,7 @@ fn render_album_artist_view(app: &LxPureApp, cx: &mut Context<LxPureApp>) -> Any
                                     .text_size(px(13.5))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(0xFFFFFF))
-                                    .child(initial),
+                                    .child(initial_el),
                             )
                             .child(
                                 v_flex()
@@ -1835,7 +2039,8 @@ fn render_album_artist_view(app: &LxPureApp, cx: &mut Context<LxPureApp>) -> Any
                 .flex_shrink_0()
                 .gap(px(8.))
                 .child(render_progress_section(app))
-                .child(render_core_transport(app, cx)),
+                .child(render_core_transport(app, cx))
+                .child(render_utility_and_volume(app, cx)),
         )
         .into_any_element()
 }
@@ -1882,6 +2087,7 @@ fn render_quality_overlay(app: &LxPureApp, cx: &mut Context<LxPureApp>) -> AnyEl
                 .when(!active, |el| {
                     el.hover(|s| s.bg(rgba(0xFFFFFF16)).border_color(rgba(0xFFFFFF2B)))
                 })
+                .active(|s| s.opacity(0.85))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.switch_current_track_quality(q, window, cx);
                 }))
@@ -1936,6 +2142,7 @@ fn render_quality_overlay(app: &LxPureApp, cx: &mut Context<LxPureApp>) -> AnyEl
                     .border_1()
                     .border_color(rgba(0xFFFFFF22))
                     .hover(|s| s.bg(rgba(0xFFFFFF20)).border_color(rgba(0xFFFFFF38)))
+                    .active(|s| s.opacity(0.85))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.retry_current_track_alternate_source(window, cx);
                     }))
@@ -1979,6 +2186,7 @@ fn render_quality_overlay(app: &LxPureApp, cx: &mut Context<LxPureApp>) -> AnyEl
                     .border_1()
                     .border_color(if is_active { rgba(0x38BDF855) } else { rgba(0xFFFFFF12) })
                     .hover(|s| s.bg(rgba(0xFFFFFF18)))
+                    .active(|s| s.opacity(0.85))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.switch_current_track_source(id_click.clone(), window, cx);
                     }))
@@ -2057,10 +2265,12 @@ fn render_quality_overlay(app: &LxPureApp, cx: &mut Context<LxPureApp>) -> AnyEl
         .id("full-quality-backdrop")
         .absolute()
         .inset_0()
-        .bg(rgba(0x0000007A))
+        .bg(rgba(0x00000048))
         .flex()
-        .items_center()
-        .justify_center()
+        .items_start()
+        .justify_end()
+        .pt(px(58.))
+        .pr(px(24.))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, _, cx| {
@@ -2093,6 +2303,7 @@ fn sleep_row(
         .border_color(if active { rgba(0x38BDF866) } else { rgba(0xFFFFFF14) })
         .bg(if active { rgba(0x38BDF826) } else { rgba(0xFFFFFF08) })
         .when(!active, |el| el.hover(|s| s.bg(rgba(0xFFFFFF16))))
+        .active(|s| s.opacity(0.85))
         .on_click(cx.listener(on_click))
         .child(
             h_flex()
@@ -2224,10 +2435,12 @@ fn render_sleep_timer_overlay(app: &LxPureApp, cx: &mut Context<LxPureApp>) -> A
         .id("full-sleep-backdrop")
         .absolute()
         .inset_0()
-        .bg(rgba(0x0000007A))
+        .bg(rgba(0x00000048))
         .flex()
-        .items_center()
-        .justify_center()
+        .items_start()
+        .justify_end()
+        .pt(px(58.))
+        .pr(px(24.))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, _, cx| {
@@ -2252,8 +2465,9 @@ pub fn render_full_player(
         (rgb(0x141A26), rgb(0x090B10))
     };
 
-    let cover = app
-        .snapshot()
+    let snap = app.snapshot();
+    let is_playing = snap.is_playing;
+    let cover = snap
         .current_track
         .as_ref()
         .and_then(|t| app.resolved_cover_for(t));
@@ -2305,28 +2519,28 @@ pub fn render_full_player(
             linear_color_stop(secondary_bg, 1.),
         ))
         .text_color(rgb(0xF8FAFC))
-        // Subtle diagonal accent sheen (hardware linear gradient, < 0.1ms)
+        // Subtle diagonal accent sheen: slow breathing drift while playing, static when paused
         .when(fluid, |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .bg(linear_gradient(
-                        315.,
-                        linear_color_stop(ambient_rgba(ambient.accent_rgb, 0x36), 0.),
-                        linear_color_stop(ambient_rgba(ambient.primary_rgb, 0x00), 0.55),
-                    )),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .bg(linear_gradient(
-                        45.,
-                        linear_color_stop(ambient_rgba(ambient.secondary_rgb, 0x55), 0.),
-                        linear_color_stop(ambient_rgba(ambient.accent_rgb, 0x16), 1.),
-                    )),
-            )
+            el.child(fluid_sheen_layer(
+                "full-fluid-sheen-a",
+                14,
+                315.,
+                ambient_rgba(ambient.accent_rgb, 0x36),
+                ambient_rgba(ambient.primary_rgb, 0x00),
+                0.55,
+                false,
+                is_playing,
+            ))
+            .child(fluid_sheen_layer(
+                "full-fluid-sheen-b",
+                19,
+                45.,
+                ambient_rgba(ambient.secondary_rgb, 0x55),
+                ambient_rgba(ambient.accent_rgb, 0x16),
+                1.0,
+                true,
+                is_playing,
+            ))
         })
         // Bottom-weighted soft dark scrim matching `FluidAmbientBackground.kt` (0.22 -> 0.50)
         .child(
