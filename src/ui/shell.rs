@@ -212,6 +212,7 @@ impl ImageCache for BoundedImageCache {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FullPlayerTab {
     Split,
+    Vinyl,
     Cover,
     AlbumArtist,
 }
@@ -460,6 +461,9 @@ pub struct LxPureApp {
     pub(crate) theme_picker_open: bool,
     pub(crate) full_player_open: bool,
     pub(crate) full_player_tab: FullPlayerTab,
+    pub(crate) full_visualizer_enabled: bool,
+    pub(crate) full_last_mouse_move: Instant,
+    pub(crate) full_idle_dimmed: bool,
     pub(crate) sleep_timer: SleepTimer,
     pub(crate) sleep_timer_open: bool,
     pub(crate) quality_sheet_open: bool,
@@ -850,6 +854,9 @@ impl LxPureApp {
             theme_picker_open: false,
             full_player_open: false,
             full_player_tab: FullPlayerTab::Split,
+            full_visualizer_enabled: true,
+            full_last_mouse_move: Instant::now(),
+            full_idle_dimmed: false,
             sleep_timer: SleepTimer::Off,
             sleep_timer_open: false,
             quality_sheet_open: false,
@@ -1964,6 +1971,10 @@ impl LxPureApp {
     }
 
     pub fn set_full_player(&mut self, open: bool, cx: &mut Context<Self>) {
+        if open {
+            self.full_last_mouse_move = Instant::now();
+            self.full_idle_dimmed = false;
+        }
         self.full_player_open = open;
         cx.notify();
     }
@@ -2209,6 +2220,19 @@ impl LxPureApp {
                     self.last_auto_lyric_idx = active_idx;
                 }
             }
+        }
+
+        // 6b. Auto-dim full-player chrome after 5s of pointer inactivity during playback
+        if self.full_player_open
+            && self.snapshot.is_playing
+            && !self.quality_sheet_open
+            && !self.sleep_timer_open
+            && !self.queue_drawer_open
+            && !self.full_idle_dimmed
+            && self.full_last_mouse_move.elapsed() >= Duration::from_secs(5)
+        {
+            self.full_idle_dimmed = true;
+            cx.notify();
         }
 
         let ui_visible = !self.window_hidden && !self.window_minimized;
@@ -3926,6 +3950,8 @@ impl LxPureApp {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if is_playing {
                         this.full_player_open = true;
+                        this.full_last_mouse_move = Instant::now();
+                        this.full_idle_dimmed = false;
                         cx.notify();
                     } else {
                         this.start_hero_playback(&track_cover, &queue_cover, window, cx);
@@ -4022,6 +4048,8 @@ impl LxPureApp {
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if is_playing {
                                         this.full_player_open = true;
+                                        this.full_last_mouse_move = Instant::now();
+                                        this.full_idle_dimmed = false;
                                         cx.notify();
                                     } else {
                                         this.start_hero_playback(
@@ -6698,6 +6726,8 @@ impl LxPureApp {
                                 this.context_menu = None;
                                 this.playlist_context_menu = None;
                                 this.full_player_open = true;
+                                this.full_last_mouse_move = Instant::now();
+                                this.full_idle_dimmed = false;
                                 this.last_auto_lyric_idx = None;
                                 cx.notify();
                             }))
@@ -7192,6 +7222,8 @@ impl LxPureApp {
                                 this.context_menu = None;
                                 this.playlist_context_menu = None;
                                 this.full_player_open = true;
+                                this.full_last_mouse_move = Instant::now();
+                                this.full_idle_dimmed = false;
                                 this.last_auto_lyric_idx = None;
                                 cx.notify();
                             }))

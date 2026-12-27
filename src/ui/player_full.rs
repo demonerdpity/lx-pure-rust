@@ -1,13 +1,15 @@
 use gpui::{
-    Animation, AnimationExt, AnyElement, BoxShadow, ClickEvent, Context, Div, FontWeight,
-    InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Rgba, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, Window, WindowControlArea, div, img,
-    linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, relative, rgb, rgba,
-    uniform_list,
+    Animation, AnimationExt, AnyElement, Bounds, BoxShadow, ClickEvent, Context, Div, FontWeight,
+    Hsla, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, PathBuilder,
+    Pixels, Rgba, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window,
+    WindowControlArea, canvas, div, fill, img, linear_color_stop, linear_gradient, point,
+    prelude::FluentBuilder as _, px, relative, rgb, rgba, size, uniform_list,
 };
 use gpui_component::{Icon, h_flex, slider::Slider, tooltip::Tooltip, v_flex};
 use gpui_kit_assets::IconName;
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -136,6 +138,108 @@ fn cover_ambient_shadow(accent_rgb: u32, is_playing: bool) -> Vec<BoxShadow> {
         .blur_radius(px(46.))
         .spread_radius(px(2.)),
     ]
+}
+
+/// True while the full-screen chrome should auto-dim (no overlay currently open).
+fn idle_chrome_dimmed(app: &LxPureApp) -> bool {
+    app.full_idle_dimmed
+        && !app.quality_sheet_open
+        && !app.sleep_timer_open
+        && !app.queue_drawer_open
+}
+
+/// Shift an RGB24 color's hue by `delta` (0..1) for a flowing complementary accent.
+fn shift_hue_rgb(rgb24: u32, delta: f32) -> Rgba {
+    let base: Hsla = ambient_rgba(rgb24, 0xFF).into();
+    let shifted = Hsla {
+        h: (base.h + delta).rem_euclid(1.0),
+        ..base
+    };
+    shifted.into()
+}
+
+/// Multi-layer soft translucent halo blob (no heavy blur shaders) simulating a radial aurora orb.
+fn aurora_orb_layers(orb_size: f32, color: Rgba) -> Div {
+    let mid_size = (orb_size * 0.72).round();
+    let core_size = (orb_size * 0.46).round();
+    div()
+        .size(px(orb_size))
+        .rounded(px(9999.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(linear_gradient(
+            135.,
+            linear_color_stop(color.opacity(0.42), 0.),
+            linear_color_stop(color.opacity(0.0), 1.),
+        ))
+        .child(
+            div()
+                .size(px(mid_size))
+                .rounded(px(9999.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(linear_gradient(
+                    135.,
+                    linear_color_stop(color.opacity(0.48), 0.),
+                    linear_color_stop(color.opacity(0.04), 1.),
+                ))
+                .child(
+                    div()
+                        .size(px(core_size))
+                        .rounded(px(9999.))
+                        .bg(linear_gradient(
+                            135.,
+                            linear_color_stop(color.opacity(0.62), 0.),
+                            linear_color_stop(color.opacity(0.08), 1.),
+                        )),
+                ),
+        )
+}
+
+/// Slow orbiting multi-color aurora orb; freezes elegantly while paused.
+fn render_aurora_orb(
+    id: &'static str,
+    orb_size: f32,
+    seconds: u64,
+    vp_w: f32,
+    vp_h: f32,
+    base_x: f32,
+    base_y: f32,
+    amp_x: f32,
+    amp_y: f32,
+    phase: f32,
+    color: Rgba,
+    is_playing: bool,
+) -> AnyElement {
+    let base_left = base_x * vp_w - orb_size / 2.0;
+    let base_top = base_y * vp_h - orb_size / 2.0;
+    let base = aurora_orb_layers(orb_size, color)
+        .absolute()
+        .left(px(base_left))
+        .top(px(base_top))
+        .opacity(0.45);
+    if !is_playing {
+        return base.into_any_element();
+    }
+    base.with_animation(
+        id,
+        Animation::new(Duration::from_secs(seconds))
+            .repeat()
+            .with_max_fps(20.),
+        move |el, progress| {
+            let t = progress * std::f32::consts::TAU;
+            let dx = (t + phase).sin() * amp_x + (t * 2.0 + phase).cos() * amp_x * 0.20;
+            let dy =
+                (t * 0.85 + phase * 1.3).cos() * amp_y + (t * 1.7 + phase).sin() * amp_y * 0.18;
+            let opacity = 0.45 + (t * 0.8 + phase).sin() * 0.17;
+            el.left(px(base_left + dx))
+                .top(px(base_top + dy))
+                .opacity(opacity.clamp(0.28, 0.62))
+        },
+    )
+    .into_any_element()
 }
 
 /// Slow breathing diagonal sheen for the fluid ambience (GPU linear gradient only).
@@ -415,6 +519,9 @@ fn render_top_bar(
         .w_full()
         .h(px(54.))
         .flex_shrink_0()
+        .when(idle_chrome_dimmed(app), |el| {
+            el.opacity(0.14).hover(|s| s.opacity(1.0))
+        })
         .items_center()
         .pl(px(18.))
         .pr(px(0.))
@@ -476,8 +583,16 @@ fn render_top_bar(
                     cx,
                 ))
                 .child(mode_pill_button(
-                    "full-tab-cover",
+                    "full-tab-vinyl",
                     IconName::Disc3,
+                    "黑胶",
+                    FullPlayerTab::Vinyl,
+                    active_tab,
+                    cx,
+                ))
+                .child(mode_pill_button(
+                    "full-tab-cover",
+                    IconName::Image,
                     "封面",
                     FullPlayerTab::Cover,
                     active_tab,
@@ -564,6 +679,46 @@ fn render_top_bar(
                         }))
                         .child(Icon::new(IconName::MicVocal).size(px(13.)).text_color(rgb(0xFFFFFF)))
                         .child("K歌"),
+                )
+                .child(
+                    div()
+                        .id("full-top-visualizer-toggle")
+                        .cursor_pointer()
+                        .px(px(9.))
+                        .py(px(6.))
+                        .rounded(px(99.))
+                        .bg(if app.full_visualizer_enabled {
+                            rgba(0x38BDF82E)
+                        } else {
+                            rgba(0xFFFFFF14)
+                        })
+                        .border_1()
+                        .border_color(if app.full_visualizer_enabled {
+                            rgba(0x38BDF866)
+                        } else {
+                            rgba(0xFFFFFF20)
+                        })
+                        .hover(|s| s.bg(rgba(0xFFFFFF26)))
+                        .active(|s| s.opacity(0.82))
+                        .tooltip(|window, cx| {
+                            Tooltip::new("开关底部律动频谱").build(window, cx)
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.full_visualizer_enabled = !this.full_visualizer_enabled;
+                            cx.notify();
+                        }))
+                        .child(
+                            Icon::new(IconName::AudioWaveform)
+                                .size(px(14.))
+                                .text_color(if app.full_visualizer_enabled {
+                                    rgb(0x7DD3FC)
+                                } else {
+                                    rgba(0xFFFFFF99)
+                                }),
+                        ),
                 )
                 .child(
                     div()
@@ -1468,6 +1623,9 @@ fn render_lyrics_stage(
                 .justify_between()
                 .gap(px(8.))
                 .px(px(4.))
+                .when(idle_chrome_dimmed(app), |el| {
+                    el.opacity(0.18).hover(|s| s.opacity(1.0))
+                })
                 .child(
                     h_flex()
                         .items_center()
@@ -2452,6 +2610,643 @@ fn render_sleep_timer_overlay(app: &LxPureApp, cx: &mut Context<LxPureApp>) -> A
         .into_any_element()
 }
 
+/// Turntable deck: frosted base ring, grooved record with rotating canvas sheen + center
+/// pulse halo, and a canvas-drawn metallic tonearm that drops on playback and parks when paused.
+fn render_vinyl_deck(
+    app: &LxPureApp,
+    cover: Option<&str>,
+    disc_sz: f32,
+    cx: &mut Context<LxPureApp>,
+) -> impl IntoElement {
+    let snap = app.snapshot();
+    let is_playing = snap.is_playing;
+    let ambient = app.ambient_colors();
+    let deck_sz = disc_sz + 56.0;
+    let label_sz = (disc_sz * 0.56).round();
+    let halo_sz = (label_sz + 26.0).round();
+
+    // Rotating specular sheen angle shared between animation and canvas paint.
+    let spin_angle = Rc::new(Cell::new(0.0_f32));
+    let paint_angle = Rc::clone(&spin_angle);
+    let sheen_canvas = canvas(
+        move |_bounds, _window, _cx| (),
+        move |bounds: Bounds<Pixels>, _, window, _cx| {
+            let w = f32::from(bounds.size.width);
+            let h = f32::from(bounds.size.height);
+            let center_x = f32::from(bounds.origin.x) + w / 2.0;
+            let center_y = f32::from(bounds.origin.y) + h / 2.0;
+            let radius = (w.min(h) / 2.0 - 4.0).max(1.0);
+            let angle = paint_angle.get();
+
+            let push_wedge = |window: &mut Window, half: f32, r_frac: f32, color: Rgba| {
+                let mut pts = Vec::new();
+                pts.push(point(px(center_x), px(center_y)));
+                for j in 0..=14 {
+                    let a = angle - half + 2.0 * half * j as f32 / 14.0;
+                    let r = radius * r_frac;
+                    pts.push(point(
+                        px(center_x + r * a.cos()),
+                        px(center_y + r * a.sin()),
+                    ));
+                }
+                let mut builder = PathBuilder::fill();
+                builder.add_polygon(&pts, true);
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, color);
+                }
+            };
+            push_wedge(window, 0.52, 0.96, rgba(0xFFFFFF0C));
+            push_wedge(window, 0.18, 0.92, rgba(0xFFFFFF14));
+
+            // Thin sweeping specular arc following the rotation.
+            let arc_r = radius * 0.85;
+            let start_angle = angle - 1.15;
+            let mut arc = PathBuilder::stroke(px(1.5));
+            arc.move_to(point(
+                px(center_x + arc_r * start_angle.cos()),
+                px(center_y + arc_r * start_angle.sin()),
+            ));
+            for j in 1..=26 {
+                let a = start_angle + 2.3 * j as f32 / 26.0;
+                arc.line_to(point(
+                    px(center_x + arc_r * a.cos()),
+                    px(center_y + arc_r * a.sin()),
+                ));
+            }
+            if let Ok(path) = arc.build() {
+                window.paint_path(path, rgba(0xFFFFFF14));
+            }
+        },
+    )
+    .absolute()
+    .inset_0();
+
+    let sheen_el: AnyElement = if is_playing {
+        sheen_canvas
+            .with_animation(
+                "full-vinyl-spin-sheen",
+                Animation::new(Duration::from_secs(18))
+                    .repeat()
+                    .with_max_fps(24.),
+                move |el, progress| {
+                    spin_angle.set(progress * std::f32::consts::TAU);
+                    el
+                },
+            )
+            .into_any_element()
+    } else {
+        sheen_canvas.into_any_element()
+    };
+
+    // Metallic tonearm drop/lift progress (0 = parked outside, 1 = needle on record).
+    let arm_t = Rc::new(Cell::new(if is_playing { 1.0_f32 } else { 0.0 }));
+    let paint_arm = Rc::clone(&arm_t);
+    let tonearm_canvas = canvas(
+        move |_bounds, _window, _cx| (),
+        move |bounds: Bounds<Pixels>, _, window, _cx| {
+            let w = f32::from(bounds.size.width);
+            let h = f32::from(bounds.size.height);
+            let s = w.min(h);
+            let x0 = f32::from(bounds.origin.x);
+            let y0 = f32::from(bounds.origin.y);
+            let t = paint_arm.get().clamp(0.0, 1.0);
+
+            let disc_r = ((s - 56.0) / 2.0).max(1.0);
+            let center_x = x0 + s / 2.0;
+            let center_y = y0 + s / 2.0;
+            let pivot = (x0 + s * 0.83, y0 + s * 0.14);
+            let parked = (center_x + disc_r + 12.0, center_y - disc_r * 0.42);
+            let needle_angle = -0.62_f32;
+            let needle_r = disc_r * 0.80;
+            let on_record = (
+                center_x + needle_r * needle_angle.cos(),
+                center_y + needle_r * needle_angle.sin(),
+            );
+            let needle = (
+                parked.0 + (on_record.0 - parked.0) * t,
+                parked.1 + (on_record.1 - parked.1) * t,
+            );
+            let dir_x = needle.0 - pivot.0;
+            let dir_y = needle.1 - pivot.1;
+            let len = (dir_x * dir_x + dir_y * dir_y).sqrt().max(1.0);
+            let ux = dir_x / len;
+            let uy = dir_y / len;
+            let arm_start = (pivot.0 + ux * s * 0.045, pivot.1 + uy * s * 0.045);
+            let arm_end = (needle.0 - ux * s * 0.035, needle.1 - uy * s * 0.035);
+            let ctrl = (
+                (arm_start.0 + arm_end.0) / 2.0 + uy * 6.0,
+                (arm_start.1 + arm_end.1) / 2.0 - ux * 6.0,
+            );
+
+            let draw_curve = |window: &mut Window, width: f32, color: Rgba, ox: f32, oy: f32| {
+                let mut builder = PathBuilder::stroke(px(width));
+                builder.move_to(point(px(arm_start.0 + ox), px(arm_start.1 + oy)));
+                builder.curve_to(
+                    point(px(arm_end.0 + ox), px(arm_end.1 + oy)),
+                    point(px(ctrl.0 + ox), px(ctrl.1 + oy)),
+                );
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, color);
+                }
+            };
+            draw_curve(window, 6.0, rgba(0x00000055), 1.5, 2.5);
+            draw_curve(window, 4.0, rgba(0xCBD5E1E6), 0.0, 0.0);
+            draw_curve(window, 1.3, rgba(0xFFFFFFB0), -0.6, -0.6);
+
+            // Headshell / cartridge aligned with the arm tip.
+            let draw_head = |window: &mut Window, width: f32, color: Rgba, ox: f32, oy: f32| {
+                let mut builder = PathBuilder::stroke(px(width));
+                builder.move_to(point(px(arm_end.0 + ox), px(arm_end.1 + oy)));
+                builder.line_to(point(px(needle.0 + ox), px(needle.1 + oy)));
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, color);
+                }
+            };
+            draw_head(window, 9.0, rgba(0x00000044), 1.2, 2.0);
+            draw_head(window, 7.0, rgba(0x94A3B8F2), 0.0, 0.0);
+            draw_head(window, 2.2, rgba(0xE2E8F0FF), 0.0, 0.0);
+
+            let paint_dot = |window: &mut Window, x: f32, y: f32, r: f32, color: Rgba| {
+                window.paint_quad(
+                    fill(
+                        Bounds::new(
+                            point(px(x - r), px(y - r)),
+                            size(px(r * 2.0), px(r * 2.0)),
+                        ),
+                        color,
+                    )
+                    .corner_radii(px(r)),
+                );
+            };
+            // Metal pivot bearing base + highlight dot.
+            paint_dot(window, pivot.0, pivot.1, s * 0.052, rgba(0x00000066));
+            paint_dot(window, pivot.0, pivot.1, s * 0.046, rgba(0x94A3B8E6));
+            paint_dot(window, pivot.0, pivot.1, s * 0.034, rgba(0xE2E8F0F2));
+            paint_dot(window, pivot.0, pivot.1, s * 0.014, rgba(0x334155E6));
+            paint_dot(
+                window,
+                pivot.0 - s * 0.008,
+                pivot.1 - s * 0.010,
+                s * 0.006,
+                rgba(0xFFFFFF99),
+            );
+            // Cartridge stylus tip.
+            paint_dot(
+                window,
+                needle.0,
+                needle.1,
+                s * 0.010,
+                ambient_rgba(ambient.accent_rgb, 0xF0),
+            );
+        },
+    )
+    .absolute()
+    .inset_0();
+
+    let tonearm_el: AnyElement = if is_playing {
+        tonearm_canvas
+            .with_animation(
+                "full-vinyl-tonearm-drop",
+                Animation::new(Duration::from_millis(650))
+                    .with_easing(|t| 1.0 - (1.0 - t) * (1.0 - t)),
+                move |el, progress| {
+                    arm_t.set(progress);
+                    el
+                },
+            )
+            .into_any_element()
+    } else {
+        tonearm_canvas.into_any_element()
+    };
+
+    // Center micro-pulse halo behind the label.
+    let halo = div()
+        .absolute()
+        .left(px((disc_sz - halo_sz) / 2.0))
+        .top(px((disc_sz - halo_sz) / 2.0))
+        .size(px(halo_sz))
+        .rounded(px(9999.))
+        .border_1()
+        .border_color(ambient_rgba(ambient.accent_rgb, 0x99))
+        .opacity(0.16);
+    let halo_el: AnyElement = if is_playing {
+        halo.with_animation(
+            "full-vinyl-center-pulse",
+            Animation::new(Duration::from_millis(2800))
+                .repeat()
+                .with_max_fps(20.),
+            |el, progress| {
+                let wave = (progress * std::f32::consts::TAU).sin() * 0.5 + 0.5;
+                el.opacity(0.08 + wave * 0.32)
+            },
+        )
+        .into_any_element()
+    } else {
+        halo.into_any_element()
+    };
+
+    let mut disc = div()
+        .relative()
+        .size(px(disc_sz))
+        .flex_shrink_0()
+        .rounded(px(9999.))
+        .bg(rgb(0x0A0B0F))
+        .border_1()
+        .border_color(rgba(0xFFFFFF14))
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_center();
+    for frac in [0.94_f32, 0.86, 0.78, 0.71, 0.64] {
+        let ring = disc_sz * frac;
+        let off = (disc_sz - ring) / 2.0;
+        disc = disc.child(
+            div()
+                .absolute()
+                .left(px(off))
+                .top(px(off))
+                .size(px(ring))
+                .rounded(px(9999.))
+                .border_1()
+                .border_color(rgba(0xFFFFFF0D)),
+        );
+    }
+    disc = disc.child(halo_el).child(
+        div()
+            .relative()
+            .size(px(label_sz))
+            .rounded(px(9999.))
+            .overflow_hidden()
+            .border_1()
+            .border_color(rgba(0xFFFFFF2E))
+            .child(render_cover_art(cover, label_sz, label_sz / 2.0))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(9999.))
+                    .border_1()
+                    .border_color(rgba(0x00000055)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px((label_sz - 18.0) / 2.0))
+                    .top(px((label_sz - 18.0) / 2.0))
+                    .size(px(18.))
+                    .rounded(px(9999.))
+                    .bg(rgb(0x0A0B0F))
+                    .border_1()
+                    .border_color(rgba(0xFFFFFF4D))
+                    .shadow_md()
+                    .child(
+                        div()
+                            .absolute()
+                            .inset(px(4.))
+                            .rounded(px(9999.))
+                            .bg(linear_gradient(
+                                135.,
+                                linear_color_stop(rgba(0xFFFFFF70), 0.),
+                                linear_color_stop(rgba(0xFFFFFF14), 1.),
+                            )),
+                    ),
+            ),
+    );
+    disc = disc.child(sheen_el);
+
+    div()
+        .id("full-vinyl-deck")
+        .relative()
+        .size(px(deck_sz))
+        .flex_shrink_0()
+        .rounded(px(9999.))
+        .bg(linear_gradient(
+            145.,
+            linear_color_stop(rgba(0xFFFFFF14), 0.),
+            linear_color_stop(rgba(0xFFFFFF06), 1.),
+        ))
+        .border_1()
+        .border_color(rgba(0xFFFFFF20))
+        .shadow(cover_ambient_shadow(ambient.accent_rgb, is_playing))
+        .cursor_pointer()
+        .active(|s| s.opacity(0.94))
+        .tooltip(|window, cx| Tooltip::new("点击黑胶播放 / 暂停").build(window, cx))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.toggle_play_pause(cx);
+        }))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(disc)
+        .child(tonearm_el)
+}
+
+/// Immersive golden-ratio vinyl stage (`max_w = 1160px`): ritual turntable on the left,
+/// classic metadata + live two-line lyrics + full transport on the right.
+fn render_vinyl_view(
+    app: &LxPureApp,
+    cover: Option<&str>,
+    compact: bool,
+    vp_h: f32,
+    cx: &mut Context<LxPureApp>,
+) -> AnyElement {
+    let snap = app.snapshot();
+    let track = snap.current_track.as_ref();
+    let is_fav = track.is_some_and(|t| app.is_favorite(&t.id));
+    let title_text = track
+        .map(|t| t.title.clone())
+        .unwrap_or_else(|| "轻雪音乐 · 暂未播放".to_string());
+    let disc_sz = (vp_h - 420.0).clamp(300.0, 356.0);
+
+    let lyrics = app.current_lyrics();
+    let eff_pos = app.effective_lyric_position_ms();
+    let active_idx = lyrics.active_index_at(eff_pos);
+    let current_text = active_idx
+        .and_then(|i| lyrics.lines.get(i))
+        .map(|l| l.text.clone())
+        .or_else(|| lyrics.lines.first().map(|l| l.text.clone()))
+        .unwrap_or_else(|| "纯音乐 / 暂无歌词".to_string());
+    let next_text = active_idx
+        .and_then(|i| lyrics.lines.get(i + 1))
+        .map(|l| l.text.clone())
+        .or_else(|| {
+            if active_idx.is_none() {
+                lyrics.lines.get(1).map(|l| l.text.clone())
+            } else {
+                None
+            }
+        });
+
+    let lyric_card = v_flex()
+        .id("full-vinyl-lyric-card")
+        .w_full()
+        .cursor_pointer()
+        .gap(px(7.))
+        .px(px(18.))
+        .py(px(15.))
+        .rounded(px(18.))
+        .bg(rgba(0xFFFFFF0D))
+        .border_1()
+        .border_color(rgba(0xFFFFFF1C))
+        .hover(|s| s.bg(rgba(0xFFFFFF16)).border_color(rgba(0xFFFFFF32)))
+        .active(|s| s.opacity(0.86))
+        .tooltip(|window, cx| Tooltip::new("点击进入双栏完整歌词舞台").build(window, cx))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.set_full_player_tab(FullPlayerTab::Split, cx);
+        }))
+        .child(
+            h_flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    Icon::new(IconName::AudioLines)
+                        .size(px(12.5))
+                        .text_color(rgba(0xFFFFFF88)),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgba(0xFFFFFF88))
+                        .child("实时歌词"),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .truncate()
+                .text_size(px(18.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(0xFFFFFF))
+                .child(current_text),
+        )
+        .when_some(next_text, |el, next| {
+            el.child(
+                div()
+                    .w_full()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .truncate()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgba(0xFFFFFF78))
+                    .child(next),
+            )
+        });
+
+    let info_header = h_flex()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .justify_between()
+        .gap(px(10.))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .w_full()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .truncate()
+                        .text_size(px(26.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(0xFFFFFF))
+                        .child(title_text),
+                )
+                .when_some(track, |el, t| {
+                    let artist_click = t.artist.clone();
+                    el.child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(
+                                h_flex()
+                                    .id("full-vinyl-artist-btn")
+                                    .cursor_pointer()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .ml(px(-5.))
+                                    .px(px(5.))
+                                    .py(px(2.))
+                                    .rounded(px(7.))
+                                    .hover(|s| s.bg(rgba(0xFFFFFF18)))
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.click_artist_label(&artist_click, window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .truncate()
+                                            .text_size(px(14.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgba(0xFFFFFFD9))
+                                            .child(if t.artist.trim().is_empty() {
+                                                "未知歌手".to_string()
+                                            } else {
+                                                t.artist.clone()
+                                            }),
+                                    )
+                                    .child(
+                                        Icon::new(IconName::ChevronRight)
+                                            .size(px(13.))
+                                            .text_color(rgba(0xFFFFFF88)),
+                                    ),
+                            )
+                            .when(!t.album.trim().is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .truncate()
+                                        .text_size(px(13.5))
+                                        .text_color(rgba(0xFFFFFF78))
+                                        .child(format!("· {}", t.album)),
+                                )
+                            }),
+                    )
+                })
+                .when(track.is_none(), |el| {
+                    el.child(
+                        div()
+                            .text_size(px(13.5))
+                            .text_color(rgba(0xFFFFFF78))
+                            .child("请从本地音乐或歌单选择曲目"),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .id("full-vinyl-fav")
+                .flex_shrink_0()
+                .cursor_pointer()
+                .size(px(42.))
+                .rounded(px(99.))
+                .hover(|s| s.bg(rgba(0xFFFFFF18)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_current_favorite(cx);
+                }))
+                .child(
+                    Icon::new(IconName::Heart)
+                        .size(px(22.))
+                        .text_color(if is_fav {
+                            rgb(0xFB7185)
+                        } else {
+                            rgba(0xFFFFFFC4)
+                        }),
+                ),
+        );
+
+    let right_col = v_flex()
+        .flex_1()
+        .min_w_0()
+        .max_w(px(520.))
+        .gap(px(if compact { 12. } else { 16. }))
+        .child(info_header)
+        .child(lyric_card)
+        .child(render_progress_section(app))
+        .child(render_core_transport(app, cx))
+        .child(render_utility_and_volume(app, cx));
+
+    h_flex()
+        .flex_1()
+        .w_full()
+        .min_h_0()
+        .min_w_0()
+        .items_center()
+        .justify_center()
+        .px(px(if compact { 24. } else { 48. }))
+        .pb(px(if compact { 18. } else { 28. }))
+        .pt(px(8.))
+        .child(
+            h_flex()
+                .w_full()
+                .max_w(px(1160.))
+                .h_full()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .gap(px(if compact { 28. } else { 56. }))
+                .child(render_vinyl_deck(app, cover, disc_sz, cx))
+                .child(right_col),
+        )
+        .into_any_element()
+}
+
+/// 36 symmetrical, softly breathing ambient spectrum bars along the bottom edge.
+fn render_ambient_visualizer(app: &LxPureApp) -> AnyElement {
+    let ambient = app.ambient_colors();
+    let is_playing = app.snapshot().is_playing;
+    let bars_count = 36usize;
+    let mut bars = h_flex()
+        .w_full()
+        .h_full()
+        .items_end()
+        .justify_center()
+        .gap(px(4.));
+    for i in 0..bars_count {
+        let dist = (i as f32 - (bars_count - 1) as f32 / 2.0).abs()
+            / ((bars_count - 1) as f32 / 2.0);
+        let envelope = (1.0 - dist).max(0.0).powf(1.4) * 0.92 + 0.08;
+        let bar = div()
+            .w(px(4.))
+            .flex_shrink_0()
+            .rounded(px(2.))
+            .bg(linear_gradient(
+                0.,
+                linear_color_stop(ambient_rgba(ambient.accent_rgb, 0x70), 0.),
+                linear_color_stop(rgba(0xFFFFFF22), 1.),
+            ));
+        let bar_el: AnyElement = if is_playing {
+            let phase = i as f32 * 0.71;
+            bar.h(px(6.))
+                .with_animation(
+                    SharedString::from(format!("full-ambient-viz-{i}")),
+                    Animation::new(Duration::from_millis(2200))
+                        .repeat()
+                        .with_max_fps(24.),
+                    move |el, progress| {
+                        let t = progress * std::f32::consts::TAU;
+                        let wave = (t * 2.0 + phase).sin() * 0.42
+                            + (t * 3.0 + phase * 1.61).sin() * 0.24
+                            + (t * 5.0 + phase * 2.27).sin() * 0.16
+                            + (t + phase * 0.53).sin() * 0.18;
+                        let organic = (wave * 0.5 + 0.5).clamp(0.0, 1.0);
+                        let height = 4.0 + envelope * (0.34 + 0.66 * organic) * 34.0;
+                        el.h(px(height.clamp(4.0, 38.0)))
+                    },
+                )
+                .into_any_element()
+        } else {
+            bar.h(px(3.)).into_any_element()
+        };
+        bars = bars.child(bar_el);
+    }
+    div()
+        .absolute()
+        .bottom_0()
+        .left_0()
+        .right_0()
+        .h(px(46.))
+        .px(px(48.))
+        .child(bars)
+        .into_any_element()
+}
+
 pub fn render_full_player(
     app: &LxPureApp,
     window: &Window,
@@ -2501,17 +3296,26 @@ pub fn render_full_player(
                     .child(render_lyrics_stage(app, primary_bg, secondary_bg, cx)),
             )
             .into_any_element(),
+        FullPlayerTab::Vinyl => render_vinyl_view(app, cover.as_deref(), compact, vp_h, cx),
         FullPlayerTab::Cover => render_cover_focus_view(app, cover.as_deref(), vp_h, cx),
         FullPlayerTab::AlbumArtist => render_album_artist_view(app, cx),
     };
 
     v_flex()
+        .id("full-player-root")
         .relative()
         .flex_1()
         .size_full()
         .min_w_0()
         .min_h_0()
         .overflow_hidden()
+        .on_mouse_move(cx.listener(|this, _, _, cx| {
+            this.full_last_mouse_move = Instant::now();
+            if this.full_idle_dimmed {
+                this.full_idle_dimmed = false;
+                cx.notify();
+            }
+        }))
         // Zero-lag GPU-native multi-layer fluid gradient (NO heavy 190px BoxShadow shaders!)
         .bg(linear_gradient(
             135.,
@@ -2519,7 +3323,7 @@ pub fn render_full_player(
             linear_color_stop(secondary_bg, 1.),
         ))
         .text_color(rgb(0xF8FAFC))
-        // Subtle diagonal accent sheen: slow breathing drift while playing, static when paused
+        // Subtle diagonal accent sheen + 3 slow orbiting aurora orbs (static when paused)
         .when(fluid, |el| {
             el.child(fluid_sheen_layer(
                 "full-fluid-sheen-a",
@@ -2541,15 +3345,60 @@ pub fn render_full_player(
                 true,
                 is_playing,
             ))
+            .child(render_aurora_orb(
+                "full-aurora-orb-a",
+                560.,
+                16,
+                vp_w,
+                vp_h,
+                0.24,
+                0.30,
+                84.,
+                72.,
+                0.0,
+                ambient_rgba(ambient.accent_rgb, 0xFF),
+                is_playing,
+            ))
+            .child(render_aurora_orb(
+                "full-aurora-orb-b",
+                520.,
+                21,
+                vp_w,
+                vp_h,
+                0.76,
+                0.30,
+                90.,
+                76.,
+                1.7,
+                ambient_rgba(ambient.primary_rgb, 0xFF),
+                is_playing,
+            ))
+            .child(render_aurora_orb(
+                "full-aurora-orb-c",
+                460.,
+                26,
+                vp_w,
+                vp_h,
+                0.50,
+                0.74,
+                78.,
+                70.,
+                3.4,
+                shift_hue_rgb(ambient.secondary_rgb, 0.12),
+                is_playing,
+            ))
         })
-        // Bottom-weighted soft dark scrim matching `FluidAmbientBackground.kt` (0.22 -> 0.50)
+        // Bottom-weighted soft dark vignette keeps white lyrics legible over bright covers
         .child(
             div().absolute().inset_0().bg(linear_gradient(
                 180.,
-                linear_color_stop(rgba(0x05070B38), 0.),
-                linear_color_stop(rgba(0x05070B84), 1.),
+                linear_color_stop(rgba(0x05070B30), 0.),
+                linear_color_stop(rgba(0x05070B9C), 1.),
             )),
         )
+        .when(app.full_visualizer_enabled, |el| {
+            el.child(render_ambient_visualizer(app))
+        })
         .child(render_top_bar(app, window, compact, cx))
         .child(stage_content)
         .when(app.quality_sheet_open, |el| {
