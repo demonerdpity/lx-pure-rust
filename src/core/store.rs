@@ -10,10 +10,15 @@ use super::models::{AudioQuality, PlayMode, PlaylistRecord, Track};
 const MAX_RECENT: usize = 200;
 
 /// Resolves the data directory once, migrating a pre-rename install in place.
+/// Under `cfg(test)`, uses an isolated temp directory so unit tests never touch real user data.
 pub fn data_root() -> PathBuf {
     static DATA_ROOT: OnceLock<PathBuf> = OnceLock::new();
     DATA_ROOT
         .get_or_init(|| {
+            if cfg!(test) {
+                return std::env::temp_dir()
+                    .join(format!("sona_test_data_{}", std::process::id()));
+            }
             let local = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
             resolve_data_root(&local)
         })

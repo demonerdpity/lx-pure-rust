@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{
-    ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE,
+    HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -26,10 +27,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowThreadProcessId, HCURSOR, HICON, HMENU, IDI_APPLICATION,
     IMAGE_ICON, IsIconic, LR_LOADFROMFILE, LoadIconW, LoadImageW, MF_SEPARATOR, MF_STRING, MSG,
     PostMessageW,
-    PostQuitMessage, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow, SetWindowLongPtrW,
-    ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
-    WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_NULL, WM_RBUTTONUP, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    PostQuitMessage, RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow,
+    SetWindowLongPtrW, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
+    WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use super::media::{SmtcAction, SmtcSession, SmtcStatus};
@@ -39,9 +41,11 @@ const WINDOW_CLASS: &str = "SonaSystemHost";
 const TRAY_TOOLTIP: &str = "Sona";
 const TRAY_ICON_ID: u32 = 1;
 const HOTKEY_ID_BASE: i32 = 100;
+const SINGLE_INSTANCE_MUTEX: &str = "Local\\SonaMusicSingleInstance";
 const WM_TRAY_ICON: u32 = WM_APP + 1;
 const WM_APP_HOTKEYS: u32 = WM_APP + 2;
 const WM_APP_MEDIA: u32 = WM_APP + 3;
+const WM_APP_ACTIVATE: u32 = WM_APP + 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HotkeyAction {
@@ -437,6 +441,8 @@ struct PumpState {
     smtc: Option<SmtcSession>,
     tray_enabled: bool,
     tray_added: bool,
+    menu_open: bool,
+    taskbar_created_msg: u32,
     tooltip: String,
     icon: HICON,
     icon_owned: bool,
@@ -452,9 +458,11 @@ impl PumpState {
         if !self.tray_enabled {
             return;
         }
-        let (icon, icon_owned) = load_tray_icon();
-        self.icon = icon;
-        self.icon_owned = icon_owned;
+        if self.icon.is_null() {
+            let (icon, icon_owned) = load_tray_icon();
+            self.icon = icon;
+            self.icon_owned = icon_owned;
+        }
         let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
         data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         data.hWnd = self.hwnd;
@@ -696,8 +704,10 @@ fn create_pump_state(
                 bail!("注册隐藏系统宿主窗口类失败（错误码 {code}）。");
             }
         }
+        // Do NOT set WS_EX_NOACTIVATE: SetForegroundWindow() must succeed so the tray
+        // context menu (TrackPopupMenu) opens reliably on Windows 10/11.
         let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW,
             class_name.as_ptr(),
             window_name.as_ptr(),
             WS_POPUP,
@@ -715,6 +725,8 @@ fn create_pump_state(
         }
         hwnd
     };
+    let taskbar_created_msg =
+        unsafe { RegisterWindowMessageW(wide_nul("TaskbarCreated").as_ptr()) };
     Ok(Box::new(PumpState {
         hwnd,
         tx,
@@ -722,6 +734,8 @@ fn create_pump_state(
         smtc: None,
         tray_enabled: enable_tray,
         tray_added: false,
+        menu_open: false,
+        taskbar_created_msg,
         tooltip: String::new(),
         icon: std::ptr::null_mut(),
         icon_owned: false,
@@ -768,7 +782,13 @@ unsafe extern "system" fn wnd_proc(
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
                     let _ = state.tx.send(SystemCommand::ShowWindow);
                 }
-                WM_RBUTTONUP | WM_CONTEXTMENU => show_tray_menu(hwnd, &state.tx),
+                WM_RBUTTONUP | WM_CONTEXTMENU => {
+                    if !state.menu_open {
+                        state.menu_open = true;
+                        show_tray_menu(hwnd, &state.tx);
+                        state.menu_open = false;
+                    }
+                }
                 _ => {}
             }
             0
@@ -781,12 +801,23 @@ unsafe extern "system" fn wnd_proc(
             state.process_media_update();
             0
         }
+        WM_APP_ACTIVATE => {
+            let _ = state.tx.send(SystemCommand::ShowWindow);
+            0
+        }
         WM_CLOSE => {
             unsafe { DestroyWindow(hwnd) };
             0
         }
         WM_DESTROY => {
             unsafe { PostQuitMessage(0) };
+            0
+        }
+        _ if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg => {
+            if state.tray_enabled {
+                state.tray_added = false;
+                state.init_tray();
+            }
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -822,7 +853,7 @@ fn show_tray_menu(hwnd: HWND, tx: &Sender<SystemCommand>) {
         SetForegroundWindow(hwnd);
         let chosen = TrackPopupMenu(
             menu,
-            TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
             point.x,
             point.y,
             0,
@@ -909,6 +940,60 @@ pub fn restore_window(hwnd: isize) {
     }
 }
 
+/// Owns the single-instance mutex; closing it on drop lets the next launch take over.
+pub struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+// `CreateMutexW` lives behind the `Win32_Security` feature in windows-sys, which this crate
+// does not enable, so declare the tiny ABI locally (same as `RegisterClassExW`).
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateMutexW(attributes: *const c_void, initial_owner: i32, name: *const u16) -> HANDLE;
+}
+
+/// Returns `None` when another instance already owns the mutex.
+fn try_acquire_named_mutex(name: &str) -> Option<SingleInstanceGuard> {
+    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide_nul(name).as_ptr()) };
+    let error = unsafe { GetLastError() };
+    if handle.is_null() {
+        tracing::warn!(
+            "无法创建单实例互斥量「{name}」（错误码 {error}），本次启动不阻止重复实例。"
+        );
+        return Some(SingleInstanceGuard(std::ptr::null_mut()));
+    }
+    if error == ERROR_ALREADY_EXISTS {
+        unsafe { CloseHandle(handle) };
+        return None;
+    }
+    Some(SingleInstanceGuard(handle))
+}
+
+/// Claims the single-instance mutex, or wakes the running instance and reports `None`.
+pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    if let Some(guard) = try_acquire_named_mutex(SINGLE_INSTANCE_MUTEX) {
+        return Some(guard);
+    }
+    let class = wide_nul(WINDOW_CLASS);
+    let host_hwnd = unsafe { FindWindowW(class.as_ptr(), class.as_ptr()) };
+    if !host_hwnd.is_null() {
+        unsafe { PostMessageW(host_hwnd, WM_APP_ACTIVATE, 0, 0) };
+    } else {
+        let title = wide_nul("Sona");
+        let main_hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
+        if !main_hwnd.is_null() {
+            restore_window(main_hwnd as isize);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -919,16 +1004,6 @@ mod tests {
         SMTC_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    #[test]
-    fn aa_decoy_host_lifecycle() {
-        let _guard = lock_smtc();
-        let (host, _commands) =
-            WinSystemHost::start(HotkeyBindings::default(), false).expect("start host");
-        eprintln!("DBG aa decoy: started");
-        drop(host);
-        eprintln!("DBG aa decoy: dropped");
     }
 
     #[test]
@@ -1075,6 +1150,46 @@ mod tests {
         hide_window(0);
         restore_window(0);
         assert!(find_window_by_title("LXPureRust不存在的窗口标题").is_none());
+    }
+
+    #[test]
+    fn single_instance_mutex_blocks_duplicate_until_dropped() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let name = format!(
+            "Local\\SonaSingleInstanceTest-{}-{stamp}",
+            std::process::id()
+        );
+
+        let first = try_acquire_named_mutex(&name).expect("首次获取单实例互斥量应成功");
+        assert!(
+            try_acquire_named_mutex(&name).is_none(),
+            "第二次获取应被已有实例阻止"
+        );
+        drop(first);
+        assert!(
+            try_acquire_named_mutex(&name).is_some(),
+            "释放后应能重新获取"
+        );
+    }
+
+    #[test]
+    fn activate_message_delivers_show_window_command() {
+        let _guard = lock_smtc();
+        let (host, commands) =
+            WinSystemHost::start(HotkeyBindings::default(), false).expect("start host");
+
+        // 先让它跑一次媒体更新：lxmedia.dll 在会话尚未更新就被关闭后，同进程内下一次
+        // lx_media_open 会访问违例（既有缺陷），这里避开这条从未更新就关闭的路径。
+        host.update_media(MediaMetaUpdate::default());
+
+        let posted = unsafe { PostMessageW(host.hwnd as HWND, WM_APP_ACTIVATE, 0, 0) };
+        assert_ne!(posted, 0, "投递激活消息应成功");
+        assert_eq!(
+            commands.recv_timeout(Duration::from_secs(5)).ok(),
+            Some(SystemCommand::ShowWindow)
+        );
     }
 
     #[test]

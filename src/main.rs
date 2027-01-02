@@ -24,6 +24,10 @@ fn main() {
         )
         .init();
 
+    let Some(_single_instance) = native::win_host::acquire_single_instance() else {
+        return;
+    };
+
     let app = gpui_platform::application().with_assets(gpui_kit_assets::AllAssets);
     app.run(|cx| {
         gpui_component::init(cx);

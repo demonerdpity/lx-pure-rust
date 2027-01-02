@@ -5711,7 +5711,7 @@ dependencies = [
 
 [[package]]
 name = "sona"
-version = "2.1.0"
+version = "2.1.1"
 dependencies = [
  "aes 0.8.4",
  "anyhow",

@@ -69,6 +69,8 @@ chinesesimplified.FinishedLabel={#AppName} {#AppVersion} 已安装到你的电�
 
 [InstallDelete]
 Type: files; Name: "{app}\lx-pure-rust.exe"
+Type: files; Name: "{autodesktop}\轻雪音乐.lnk"
+Type: filesandordirs; Name: "{autoprograms}\轻雪音乐"
 
 [Files]
 Source: "{#DistDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
