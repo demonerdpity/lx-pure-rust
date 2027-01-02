@@ -1,6 +1,6 @@
 [package]
 name = "sona"
-version = "2.1.1"
+version = "2.1.2"
 edition = "2024"
 description = "Sona — Native Rust + GPUI Music Player"
 

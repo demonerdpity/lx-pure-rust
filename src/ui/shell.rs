@@ -5449,8 +5449,8 @@ impl LxPureApp {
                 .rounded(px(16.))
                 .bg(linear_gradient(
                     135.,
-                    linear_color_stop(rgba(0x38BDF838), 0.),
-                    linear_color_stop(rgba(0x6366F148), 1.),
+                    linear_color_stop(p.accent.opacity(0.24), 0.),
+                    linear_color_stop(p.ambient_glow, 1.),
                 ))
                 .shadow_xl()
                 .flex()

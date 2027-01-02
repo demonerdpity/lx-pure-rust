@@ -96,7 +96,7 @@ impl Default for LibraryData {
             play_mode: PlayMode::ListLoop,
             preferred_quality: AudioQuality::Q320k,
             is_dark: true,
-            accent_preset: "dynamic".to_string(),
+            accent_preset: "copper".to_string(),
             fluid_ambient_bg: true,
             show_translation_lyrics: true,
             auto_fallback_source: true,

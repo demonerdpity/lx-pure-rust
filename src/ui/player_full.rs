@@ -52,8 +52,8 @@ pub fn render_cover_art(cover_path: Option<&str>, size_px: f32, radius_px: f32) 
         .flex_shrink_0()
         .bg(linear_gradient(
             135.,
-            linear_color_stop(rgba(0x38BDF844), 0.),
-            linear_color_stop(rgba(0x6366F152), 1.),
+            linear_color_stop(rgba(0xF08A6C44), 0.),
+            linear_color_stop(rgba(0xE05D6852), 1.),
         ))
         .border_1()
         .border_color(rgba(0xFFFFFF1F))
@@ -63,7 +63,7 @@ pub fn render_cover_art(cover_path: Option<&str>, size_px: f32, radius_px: f32) 
         .child(
             Icon::new(IconName::Music2)
                 .size(px((size_px * 0.36).clamp(16., 64.)))
-                .text_color(rgba(0xE0F2FECC)),
+                .text_color(rgba(0xFFE4C4CC)),
         )
         .into_any_element()
 }
@@ -604,13 +604,13 @@ fn render_top_bar(
                         .py(px(6.))
                         .rounded(px(99.))
                         .bg(if app.full_visualizer_enabled {
-                            rgba(0x38BDF82E)
+                            rgba(0xF08A6C2E)
                         } else {
                             rgba(0xFFFFFF14)
                         })
                         .border_1()
                         .border_color(if app.full_visualizer_enabled {
-                            rgba(0x38BDF866)
+                            rgba(0xF08A6C66)
                         } else {
                             rgba(0xFFFFFF20)
                         })
@@ -630,7 +630,7 @@ fn render_top_bar(
                             Icon::new(IconName::AudioWaveform)
                                 .size(px(14.))
                                 .text_color(if app.full_visualizer_enabled {
-                                    rgb(0x7DD3FC)
+                                    rgb(0xFFD6B5)
                                 } else {
                                     rgba(0xFFFFFF99)
                                 }),
@@ -644,13 +644,13 @@ fn render_top_bar(
                         .py(px(6.))
                         .rounded(px(99.))
                         .bg(if sleep_active {
-                            rgba(0x38BDF82E)
+                            rgba(0xF08A6C2E)
                         } else {
                             rgba(0xFFFFFF14)
                         })
                         .border_1()
                         .border_color(if sleep_active {
-                            rgba(0x38BDF866)
+                            rgba(0xF08A6C66)
                         } else {
                             rgba(0xFFFFFF20)
                         })
@@ -2115,8 +2115,8 @@ fn render_quality_overlay(app: &LxPureApp, cx: &mut Context<LxPureApp>) -> AnyEl
                 .py(px(9.))
                 .rounded(px(13.))
                 .border_1()
-                .border_color(if active { rgba(0x38BDF866) } else { rgba(0xFFFFFF14) })
-                .bg(if active { rgba(0x38BDF826) } else { rgba(0xFFFFFF08) })
+                .border_color(if active { rgba(0xF08A6C66) } else { rgba(0xFFFFFF14) })
+                .bg(if active { rgba(0xF08A6C26) } else { rgba(0xFFFFFF08) })
                 .when(!active, |el| {
                     el.hover(|s| s.bg(rgba(0xFFFFFF16)).border_color(rgba(0xFFFFFF2B)))
                 })
@@ -2215,9 +2215,9 @@ fn render_quality_overlay(app: &LxPureApp, cx: &mut Context<LxPureApp>) -> AnyEl
                     .px(px(13.))
                     .py(px(9.))
                     .rounded(px(12.))
-                    .bg(if is_active { rgba(0x38BDF824) } else { rgba(0xFFFFFF08) })
+                    .bg(if is_active { rgba(0xF08A6C24) } else { rgba(0xFFFFFF08) })
                     .border_1()
-                    .border_color(if is_active { rgba(0x38BDF855) } else { rgba(0xFFFFFF12) })
+                    .border_color(if is_active { rgba(0xF08A6C55) } else { rgba(0xFFFFFF12) })
                     .hover(|s| s.bg(rgba(0xFFFFFF18)))
                     .active(|s| s.opacity(0.85))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -2232,7 +2232,7 @@ fn render_quality_overlay(app: &LxPureApp, cx: &mut Context<LxPureApp>) -> AnyEl
                             .truncate()
                             .text_size(px(12.5))
                             .font_weight(if is_active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                            .text_color(if is_active { rgb(0x7DD3FC) } else { rgba(0xFFFFFFE0) })
+                            .text_color(if is_active { rgb(0xFFD6B5) } else { rgba(0xFFFFFFE0) })
                             .child(src_name),
                     )
                     .when(is_active, |el| {
@@ -2344,7 +2344,7 @@ fn sleep_row(
                 .gap(px(10.))
                 .child(
                     Icon::new(icon).size(px(15.)).text_color(if active {
-                        rgb(0x7DD3FC)
+                        rgb(0xFFD6B5)
                     } else {
                         rgba(0xFFFFFFAA)
                     }),
@@ -2437,10 +2437,10 @@ fn render_sleep_timer_overlay(app: &LxPureApp, cx: &mut Context<LxPureApp>) -> A
                                     .px(px(8.))
                                     .py(px(2.))
                                     .rounded(px(99.))
-                                    .bg(rgba(0x38BDF82E))
+                                    .bg(rgba(0xF08A6C2E))
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xBAE6FD))
+                                    .text_color(rgb(0xFFE4C4))
                                     .child(b),
                             )
                         }),
@@ -3151,7 +3151,7 @@ pub fn render_full_player(
     let (primary_bg, secondary_bg) = if fluid {
         (rgb(ambient.primary_rgb), rgb(ambient.secondary_rgb))
     } else {
-        (rgb(0x141A26), rgb(0x090B10))
+        (rgb(0x1D1519), rgb(0x0B080A))
     };
 
     let snap = app.snapshot();

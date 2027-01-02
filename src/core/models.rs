@@ -424,15 +424,15 @@ pub struct AmbientColors {
 }
 
 fn default_ambient_accent() -> u32 {
-    0x5AB0CF
+    0xF08A6C
 }
 
 impl Default for AmbientColors {
     fn default() -> Self {
         Self {
-            primary_rgb: 0x32455D,
-            secondary_rgb: 0x2B3C46,
-            accent_rgb: 0x5AB0CF,
+            primary_rgb: 0x2B1E23,
+            secondary_rgb: 0x120D10,
+            accent_rgb: 0xF08A6C,
         }
     }
 }
