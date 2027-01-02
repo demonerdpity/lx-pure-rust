@@ -922,6 +922,16 @@ mod tests {
     }
 
     #[test]
+    fn aa_decoy_host_lifecycle() {
+        let _guard = lock_smtc();
+        let (host, _commands) =
+            WinSystemHost::start(HotkeyBindings::default(), false).expect("start host");
+        eprintln!("DBG aa decoy: started");
+        drop(host);
+        eprintln!("DBG aa decoy: dropped");
+    }
+
+    #[test]
     fn parses_and_canonicalizes_hotkey_chords() {
         let chord = parse_chord("ctrl+alt+p").unwrap();
         assert_eq!(chord.mods, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT);
