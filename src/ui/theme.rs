@@ -78,7 +78,7 @@ impl AccentPreset {
     pub fn label(self) -> &'static str {
         match self {
             Self::Dynamic => "封面自适应",
-            Self::SkySnow => "晴雪蓝",
+            Self::SkySnow => "天际蓝",
             Self::AppleRose => "苹果绯红",
             Self::SpotifyEmerald => "翡翠流光",
             Self::AuroraViolet => "极光紫韵",

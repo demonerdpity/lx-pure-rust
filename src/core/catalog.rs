@@ -3140,7 +3140,7 @@ fn read_public_share_redirect(address: &Url) -> Result<(u16, Option<String>)> {
     for attempt in 0..2 {
         match client
             .get(address.as_str())
-            .header("User-Agent", "LXPureDesk")
+            .header("User-Agent", "Sona/2.0")
             .header("Accept", "*/*")
             .send()
         {
@@ -3430,7 +3430,7 @@ mod tests {
     #[test]
     fn parses_netease_search_and_playlist_fixtures() {
         let search_body = r#"{"code":200,"result":{"songs":[
-            {"id":3701,"name":"纸飞机","artists":[{"name":"轻雪合成"}],
+            {"id":3701,"name":"纸飞机","artists":[{"name":"Sona合成"}],
              "album":{"id":8,"name":"合成专辑","picUrl":"http://p1.music.126.net/example.jpg"},
              "duration":"72000"},
             {"id":3702,"name":"另一首","ar":[{"name":"甲"},{"name":"乙"}],
@@ -3447,7 +3447,7 @@ mod tests {
         let first = &tracks[0];
         assert_eq!(first.id, "wy_3701");
         assert_eq!(first.title, "纸飞机");
-        assert_eq!(first.artist, "轻雪合成");
+        assert_eq!(first.artist, "Sona合成");
         assert_eq!(first.album, "合成专辑");
         assert_eq!(first.songmid, "3701");
         assert_eq!(first.duration_ms, 72_000);
@@ -3493,7 +3493,7 @@ mod tests {
         assert_eq!(playlists[0].track_count, 2);
 
         let detail_body = r#"{"code":200,"result":{"id":30,"name":"合成样本","trackCount":1,
-            "tracks":[{"id":3701,"name":"纸飞机","artists":[{"name":"轻雪合成"}],
+            "tracks":[{"id":3701,"name":"纸飞机","artists":[{"name":"Sona合成"}],
             "album":{"id":8,"name":"合成专辑","picUrl":"https://p1.music.126.net/example.jpg"},
             "duration":72000}]}}"#;
         let detail = parse_netease_playlist_detail(detail_body).unwrap();
@@ -3509,17 +3509,17 @@ mod tests {
     #[test]
     fn parses_qq_search_playlist_pages_and_leaderboard_fixtures() {
         let search_body = r#"{"code":0,"data":{"song":{"list":[
-            {"songmid":"MobileQQ","songid":4301,"songname":"纸飞机","singer":[{"name":"轻雪合成"}],
+            {"songmid":"MobileQQ","songid":4301,"songname":"纸飞机","singer":[{"name":"Sona合成"}],
              "albummid":"AlbumQq","albumname":"乡野","strMediaMid":"PrivateSandboxId",
              "size320":500,"interval":72},
-            {"songmid":"LiveQQ","songname":"纸飞机 (Live)","singer":[{"name":"轻雪合成"}],"interval":72}
+            {"songmid":"LiveQQ","songname":"纸飞机 (Live)","singer":[{"name":"Sona合成"}],"interval":72}
         ]}}}"#;
         let tracks = parse_qq_search_body(search_body, 10).unwrap();
         assert_eq!(tracks.len(), 2);
         let first = &tracks[0];
         assert_eq!(first.id, "tx_MobileQQ");
         assert_eq!(first.title, "纸飞机");
-        assert_eq!(first.artist, "轻雪合成");
+        assert_eq!(first.artist, "Sona合成");
         assert_eq!(first.album, "乡野");
         assert_eq!(first.album_id.as_deref(), Some("AlbumQq"));
         assert_eq!(first.album_mid.as_deref(), Some("AlbumQq"));
@@ -3792,10 +3792,10 @@ mod tests {
 
     #[test]
     fn aggregated_search_interleaves_groups_platform_copies_and_rejects_variants() {
-        let wy_1 = sample_track("wy_1", "纸飞机", "轻雪合成", 72_000);
+        let wy_1 = sample_track("wy_1", "纸飞机", "Sona合成", 72_000);
         let wy_2 = sample_track("wy_2", "晴天", "周杰伦", 240_000);
 
-        let mut tx_1 = sample_track("tx_1", "纸飞机", "轻雪合成", 73_000);
+        let mut tx_1 = sample_track("tx_1", "纸飞机", "Sona合成", 73_000);
         tx_1.source = MusicSource::Tx;
         tx_1.cover_url = Some("https://y.gtimg.cn/cover.jpg".to_string());
         tx_1.qualities = vec![
@@ -3803,12 +3803,12 @@ mod tests {
             QualityInfo { kind: "320k".into(), size: String::new(), hash: None },
             QualityInfo { kind: "flac".into(), size: String::new(), hash: None },
         ];
-        let mut tx_live = sample_track("tx_live", "纸飞机 (Live)", "轻雪合成", 72_000);
+        let mut tx_live = sample_track("tx_live", "纸飞机 (Live)", "Sona合成", 72_000);
         tx_live.source = MusicSource::Tx;
 
-        let mut kw_old = sample_track("kw_old", "纸飞机", "轻雪合成", 100_000);
+        let mut kw_old = sample_track("kw_old", "纸飞机", "Sona合成", 100_000);
         kw_old.source = MusicSource::Kw;
-        let mut kw_1 = sample_track("kw_1", "纸飞机", "轻雪合成", 71_500);
+        let mut kw_1 = sample_track("kw_1", "纸飞机", "Sona合成", 71_500);
         kw_1.source = MusicSource::Kw;
 
         let batches = vec![
@@ -3849,12 +3849,12 @@ mod tests {
         assert!(has_variant_mismatch("纸飞机", "纸飞机 伴奏"));
         assert!(!has_variant_mismatch("纸飞机", "纸飞机"));
 
-        let source = sample_track("wy_9", "纸飞机", "轻雪合成", 72_000);
-        let mut good = sample_track("tx_9", "纸飞机", "轻雪合成", 73_000);
+        let source = sample_track("wy_9", "纸飞机", "Sona合成", 72_000);
+        let mut good = sample_track("tx_9", "纸飞机", "Sona合成", 73_000);
         good.source = MusicSource::Tx;
         assert!(is_track_match(&source, &good, 10_000));
 
-        let mut live = sample_track("tx_live", "纸飞机 (Live)", "轻雪合成", 72_000);
+        let mut live = sample_track("tx_live", "纸飞机 (Live)", "Sona合成", 72_000);
         live.source = MusicSource::Tx;
         assert!(!is_track_match(&source, &live, 10_000));
 
@@ -3862,7 +3862,7 @@ mod tests {
         wrong_artist.source = MusicSource::Tx;
         assert!(!is_track_match(&source, &wrong_artist,10_000));
 
-        let mut wrong_duration = sample_track("tx_11", "纸飞机", "轻雪合成", 98_000);
+        let mut wrong_duration = sample_track("tx_11", "纸飞机", "Sona合成", 98_000);
         wrong_duration.source = MusicSource::Tx;
         assert!(!is_track_match(&source, &wrong_duration, 10_000));
         // Unknown duration (0) is tolerated by the matcher.

@@ -1986,7 +1986,7 @@ impl LxPureApp {
                                             .text_size(px(13.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(p.text_primary)
-                                            .child(format!("轻雪音乐 (LX Pure Rust) v{APP_VERSION}")),
+                                            .child(format!("Sona v{APP_VERSION}")),
                                     )
                                     .child(
                                         div()

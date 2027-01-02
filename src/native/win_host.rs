@@ -35,8 +35,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use super::media::{SmtcAction, SmtcSession, SmtcStatus};
 use crate::core::store::data_root;
 
-const WINDOW_CLASS: &str = "LXPureRustSystemHost";
-const TRAY_TOOLTIP: &str = "轻雪音乐";
+const WINDOW_CLASS: &str = "SonaSystemHost";
+const TRAY_TOOLTIP: &str = "Sona";
 const TRAY_ICON_ID: u32 = 1;
 const HOTKEY_ID_BASE: i32 = 100;
 const WM_TRAY_ICON: u32 = WM_APP + 1;
@@ -813,8 +813,8 @@ fn show_tray_menu(hwnd: HWND, tx: &Sender<SystemCommand>) {
     append_menu(menu, MENU_DESKTOP_LYRICS, "显示 / 隐藏桌面歌词");
     append_menu(menu, MENU_UNLOCK_LYRICS, "解锁桌面歌词穿透");
     unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null()) };
-    append_menu(menu, MENU_SHOW, "显示轻雪音乐");
-    append_menu(menu, MENU_QUIT, "退出轻雪音乐");
+    append_menu(menu, MENU_SHOW, "显示 Sona");
+    append_menu(menu, MENU_QUIT, "退出 Sona");
 
     let mut point = POINT { x: 0, y: 0 };
     unsafe { GetCursorPos(&mut point) };
@@ -1020,7 +1020,7 @@ mod tests {
     #[test]
     fn hotkey_store_round_trips_atomically() {
         let dir =
-            std::env::temp_dir().join(format!("lx_pure_rust_hotkey_store_{}", std::process::id()));
+            std::env::temp_dir().join(format!("sona_hotkey_store_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = HotkeyStore::new(&dir);
         assert_eq!(store.load(), HotkeyBindings::default());

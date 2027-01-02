@@ -1,8 +1,8 @@
 [package]
-name = "lx-pure-rust"
-version = "2.0.0"
+name = "sona"
+version = "2.1.0"
 edition = "2024"
-description = "LX Pure Music Desktop — Native Rust + GPUI Edition"
+description = "Sona — Native Rust + GPUI Music Player"
 
 [dependencies]
 gpui = "=0.3.0"

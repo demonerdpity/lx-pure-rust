@@ -158,90 +158,6 @@ fn shift_hue_rgb(rgb24: u32, delta: f32) -> Rgba {
     shifted.into()
 }
 
-/// Multi-layer soft translucent halo blob (no heavy blur shaders) simulating a radial aurora orb.
-fn aurora_orb_layers(orb_size: f32, color: Rgba) -> Div {
-    let mid_size = (orb_size * 0.72).round();
-    let core_size = (orb_size * 0.46).round();
-    div()
-        .size(px(orb_size))
-        .rounded(px(9999.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(linear_gradient(
-            135.,
-            linear_color_stop(color.opacity(0.42), 0.),
-            linear_color_stop(color.opacity(0.0), 1.),
-        ))
-        .child(
-            div()
-                .size(px(mid_size))
-                .rounded(px(9999.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(linear_gradient(
-                    135.,
-                    linear_color_stop(color.opacity(0.48), 0.),
-                    linear_color_stop(color.opacity(0.04), 1.),
-                ))
-                .child(
-                    div()
-                        .size(px(core_size))
-                        .rounded(px(9999.))
-                        .bg(linear_gradient(
-                            135.,
-                            linear_color_stop(color.opacity(0.62), 0.),
-                            linear_color_stop(color.opacity(0.08), 1.),
-                        )),
-                ),
-        )
-}
-
-/// Slow orbiting multi-color aurora orb; freezes elegantly while paused.
-fn render_aurora_orb(
-    id: &'static str,
-    orb_size: f32,
-    seconds: u64,
-    vp_w: f32,
-    vp_h: f32,
-    base_x: f32,
-    base_y: f32,
-    amp_x: f32,
-    amp_y: f32,
-    phase: f32,
-    color: Rgba,
-    is_playing: bool,
-) -> AnyElement {
-    let base_left = base_x * vp_w - orb_size / 2.0;
-    let base_top = base_y * vp_h - orb_size / 2.0;
-    let base = aurora_orb_layers(orb_size, color)
-        .absolute()
-        .left(px(base_left))
-        .top(px(base_top))
-        .opacity(0.45);
-    if !is_playing {
-        return base.into_any_element();
-    }
-    base.with_animation(
-        id,
-        Animation::new(Duration::from_secs(seconds))
-            .repeat()
-            .with_max_fps(20.),
-        move |el, progress| {
-            let t = progress * std::f32::consts::TAU;
-            let dx = (t + phase).sin() * amp_x + (t * 2.0 + phase).cos() * amp_x * 0.20;
-            let dy =
-                (t * 0.85 + phase * 1.3).cos() * amp_y + (t * 1.7 + phase).sin() * amp_y * 0.18;
-            let opacity = 0.45 + (t * 0.8 + phase).sin() * 0.17;
-            el.left(px(base_left + dx))
-                .top(px(base_top + dy))
-                .opacity(opacity.clamp(0.28, 0.62))
-        },
-    )
-    .into_any_element()
-}
-
 /// Slow breathing diagonal sheen for the fluid ambience (GPU linear gradient only).
 fn fluid_sheen_layer(
     id: &'static str,
@@ -1055,7 +971,7 @@ fn render_utility_and_volume(app: &LxPureApp, cx: &mut Context<LxPureApp>) -> im
         )
 }
 
-/// Left column of Split mode (`max_w = 430px`): large glowing artwork + metadata + full transport.
+/// Left column of Split mode (`col_w = 372px` on wide screens): large glowing artwork + metadata + full transport.
 fn render_split_left(
     app: &LxPureApp,
     cover: Option<&str>,
@@ -1070,10 +986,10 @@ fn render_split_left(
     let is_fav = track.is_some_and(|t| app.is_favorite(&t.id));
     let title_text = track
         .map(|t| t.title.clone())
-        .unwrap_or_else(|| "轻雪音乐 · 暂未播放".to_string());
+        .unwrap_or_else(|| "Sona · 暂未播放".to_string());
 
-    let col_w = if compact { 320. } else { 420. };
-    let desired_cover: f32 = if compact { 250. } else { 352. };
+    let col_w = if compact { 308. } else { 372. };
+    let desired_cover: f32 = if compact { 248. } else { 356. };
     let cover_sz = desired_cover.min((vp_h - 380.).clamp(180., desired_cover));
     let inner_cover_sz = if is_playing {
         cover_sz
@@ -1237,21 +1153,17 @@ fn render_split_left(
         .child(render_utility_and_volume(app, cx))
 }
 
-/// Apple Music / original LX Pure Desktop borderless immersive lyrics stage (`max_w = 680px`).
-fn render_lyrics_stage(
-    app: &LxPureApp,
-    primary_bg: Rgba,
-    secondary_bg: Rgba,
-    cx: &mut Context<LxPureApp>,
-) -> AnyElement {
+/// Apple Music / QQ Music style borderless immersive lyrics stage (`max_w = 740px`).
+fn render_lyrics_stage(app: &LxPureApp, compact: bool, cx: &mut Context<LxPureApp>) -> AnyElement {
     let lyrics = app.current_lyrics();
     if lyrics.lines.is_empty() {
         return v_flex()
             .flex_1()
             .min_w_0()
-            .max_w(px(680.))
+            .max_w(px(740.))
             .h_full()
             .min_h_0()
+            .pl(px(if compact { 0. } else { 24. }))
             .items_center()
             .justify_center()
             .gap(px(12.))
@@ -1312,24 +1224,24 @@ fn render_lyrics_stage(
     });
     let show_interlude_dots = is_playing && (prelude || long_interlude);
 
-    // Generous, expressive Apple Music / original LX Pure Desktop typography!
+    // Generous, expressive Apple Music / QQ Music typography with natural depth falloff
     let active_size = match font_scale {
-        0 => 26.,
-        1 => 30.,
-        _ => 35.,
+        0 => 28.,
+        1 => 33.,
+        _ => 38.,
     };
     let inactive_size = match font_scale {
-        0 => 20.,
-        1 => 22.,
-        _ => 25.,
+        0 => 19.,
+        1 => 21.,
+        _ => 24.,
     };
     let row_h = match (show_translation && has_translation, font_scale) {
-        (true, 2) => 136.,
-        (true, 1) => 116.,
-        (true, _) => 102.,
-        (false, 2) => 110.,
-        (false, 1) => 94.,
-        (false, _) => 82.,
+        (true, 2) => 114.,
+        (true, 1) => 98.,
+        (true, _) => 86.,
+        (false, 2) => 84.,
+        (false, 1) => 72.,
+        (false, _) => 64.,
     };
 
     let lines_arc: Arc<Vec<LyricLine>> = Arc::new(lyrics.lines.clone());
@@ -1352,11 +1264,13 @@ fn render_lyrics_stage(
                 } else if manual_paused {
                     rgba(0xFFFFFFB8)
                 } else if dist == 1 {
-                    rgba(0xFFFFFF78)
+                    rgba(0xFFFFFF85)
                 } else if dist == 2 {
-                    rgba(0xFFFFFF46)
+                    rgba(0xFFFFFF52)
+                } else if dist == 3 {
+                    rgba(0xFFFFFF36)
                 } else {
-                    rgba(0xFFFFFF26)
+                    rgba(0xFFFFFF22)
                 };
                 let group_name = SharedString::from(format!("lyric-row-{idx}"));
                 let row_id = SharedString::from(format!("full-lyric-line-{idx}"));
@@ -1388,7 +1302,7 @@ fn render_lyrics_stage(
                         .line_height(relative(1.26))
                         .font_weight(if is_active {
                             FontWeight::BOLD
-                        } else if dist == 1 {
+                        } else if manual_paused || dist == 1 {
                             FontWeight::MEDIUM
                         } else {
                             FontWeight::NORMAL
@@ -1486,18 +1400,13 @@ fn render_lyrics_stage(
     };
     let offset_label = format!("{:+.1}s", offset_ms as f64 / 1000.0);
 
-    // Subtle top/bottom fade masks so scrolling lines dissolve organically instead of hard-clipping
-    let top_fade_solid = Rgba { a: 0.72, ..primary_bg };
-    let top_fade_clear = Rgba { a: 0.0, ..primary_bg };
-    let bottom_fade_solid = Rgba { a: 0.78, ..secondary_bg };
-    let bottom_fade_clear = Rgba { a: 0.0, ..secondary_bg };
-
     v_flex()
         .flex_1()
         .min_w_0()
-        .max_w(px(680.))
+        .max_w(px(740.))
         .h_full()
         .min_h_0()
+        .pl(px(if compact { 0. } else { 24. }))
         .gap(px(10.))
         .child(
             div()
@@ -1506,77 +1415,12 @@ fn render_lyrics_stage(
                 .flex_1()
                 .min_h_0()
                 .overflow_hidden()
+                .py(px(8.))
                 // Only user scroll wheel triggers manual browse pause (GPUI 0.3 on_scroll = wheel event)
                 .on_scroll(cx.listener(|this, _, _, cx| {
                     this.on_lyric_manual_scroll(cx);
                 }))
                 .child(lyrics_list)
-                // Soft top edge fade
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(42.))
-                        .bg(linear_gradient(
-                            180.,
-                            linear_color_stop(top_fade_solid, 0.),
-                            linear_color_stop(top_fade_clear, 1.),
-                        )),
-                )
-                // Soft bottom edge fade
-                .child(
-                    div()
-                        .absolute()
-                        .bottom_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(46.))
-                        .bg(linear_gradient(
-                            180.,
-                            linear_color_stop(bottom_fade_clear, 0.),
-                            linear_color_stop(bottom_fade_solid, 1.),
-                        )),
-                )
-                // Apple Music style 3-dot breathing indicator during prelude / long interlude
-                .when(show_interlude_dots, |el| {
-                    let mut dots = h_flex()
-                        .absolute()
-                        .top(px(14.))
-                        .left_0()
-                        .right_0()
-                        .justify_center()
-                        .items_center()
-                        .gap(px(7.));
-                    for dot in 0..3u32 {
-                        let phase = dot as f32 * std::f32::consts::TAU / 3.;
-                        dots = dots.child(
-                            div()
-                                .size(px(7.))
-                                .rounded(px(99.))
-                                .bg(rgb(0xFFFFFF))
-                                .opacity(0.28)
-                                .with_animation(
-                                    SharedString::from(format!(
-                                        "full-lyric-interlude-dot-{dot}"
-                                    )),
-                                    Animation::new(Duration::from_millis(1400))
-                                        .repeat()
-                                        .with_max_fps(20.),
-                                    move |el, progress| {
-                                        let wave = ((progress * std::f32::consts::TAU)
-                                            + phase)
-                                            .sin()
-                                            * 0.5
-                                            + 0.5;
-                                        el.opacity(0.28 + wave * (0.95 - 0.28))
-                                    },
-                                ),
-                        );
-                    }
-                    el.child(dots)
-                })
                 .when(manual_paused, |el| {
                     el.child(
                         div()
@@ -1614,7 +1458,7 @@ fn render_lyrics_stage(
                     )
                 }),
         )
-        // Compact, floating lyrics mini-controls (neatly aligned to 680px column)
+        // Compact, floating lyrics mini-controls (neatly aligned to 740px column)
         .child(
             h_flex()
                 .w_full()
@@ -1630,6 +1474,37 @@ fn render_lyrics_stage(
                     h_flex()
                         .items_center()
                         .gap(px(6.))
+                        // Restrained 3-dot breathing hint during prelude / long interlude
+                        .when(show_interlude_dots, |el| {
+                            let mut dots = h_flex().items_center().gap(px(4.)).mr(px(2.));
+                            for dot in 0..3u32 {
+                                let phase = dot as f32 * std::f32::consts::TAU / 3.;
+                                dots = dots.child(
+                                    div()
+                                        .size(px(5.))
+                                        .rounded(px(99.))
+                                        .bg(rgb(0xFFFFFF))
+                                        .opacity(0.25)
+                                        .with_animation(
+                                            SharedString::from(format!(
+                                                "full-lyric-interlude-dot-{dot}"
+                                            )),
+                                            Animation::new(Duration::from_millis(1400))
+                                                .repeat()
+                                                .with_max_fps(20.),
+                                            move |el, progress| {
+                                                let wave = ((progress * std::f32::consts::TAU)
+                                                    + phase)
+                                                    .sin()
+                                                    * 0.5
+                                                    + 0.5;
+                                                el.opacity(0.25 + wave * (0.85 - 0.25))
+                                            },
+                                        ),
+                                );
+                            }
+                            el.child(dots)
+                        })
                         .child(lyric_mini_btn(
                             "full-lyric-font",
                             format!("字号 {font_label}"),
@@ -1763,7 +1638,7 @@ fn render_cover_focus_view(
     };
     let title_text = track
         .map(|t| t.title.clone())
-        .unwrap_or_else(|| "轻雪音乐 · 暂未播放".to_string());
+        .unwrap_or_else(|| "Sona · 暂未播放".to_string());
 
     v_flex()
         .flex_1()
@@ -1774,7 +1649,7 @@ fn render_cover_focus_view(
         .justify_center()
         .gap(px(18.))
         .px(px(28.))
-        .pb(px(24.))
+        .pb(px(if app.full_visualizer_enabled { 46. } else { 24. }))
         .child(
             div()
                 .size(px(art_sz))
@@ -2163,7 +2038,7 @@ fn render_album_artist_view(app: &LxPureApp, cx: &mut Context<LxPureApp>) -> Any
         .min_h_0()
         .items_center()
         .px(px(28.))
-        .pb(px(22.))
+        .pb(px(if app.full_visualizer_enabled { 46. } else { 24. }))
         .gap(px(14.))
         .child(
             div()
@@ -2941,7 +2816,7 @@ fn render_vinyl_deck(
         .child(tonearm_el)
 }
 
-/// Immersive golden-ratio vinyl stage (`max_w = 1160px`): ritual turntable on the left,
+/// Immersive golden-ratio vinyl stage (`max_w = 1480px`): ritual turntable on the left,
 /// classic metadata + live two-line lyrics + full transport on the right.
 fn render_vinyl_view(
     app: &LxPureApp,
@@ -2955,8 +2830,8 @@ fn render_vinyl_view(
     let is_fav = track.is_some_and(|t| app.is_favorite(&t.id));
     let title_text = track
         .map(|t| t.title.clone())
-        .unwrap_or_else(|| "轻雪音乐 · 暂未播放".to_string());
-    let disc_sz = (vp_h - 420.0).clamp(300.0, 356.0);
+        .unwrap_or_else(|| "Sona · 暂未播放".to_string());
+    let disc_sz = (vp_h - 390.0).clamp(290.0, 380.0);
 
     let lyrics = app.current_lyrics();
     let eff_pos = app.effective_lyric_position_ms();
@@ -2985,10 +2860,10 @@ fn render_vinyl_view(
         .px(px(18.))
         .py(px(15.))
         .rounded(px(18.))
-        .bg(rgba(0xFFFFFF0D))
+        .bg(rgba(0xFFFFFF09))
         .border_1()
-        .border_color(rgba(0xFFFFFF1C))
-        .hover(|s| s.bg(rgba(0xFFFFFF16)).border_color(rgba(0xFFFFFF32)))
+        .border_color(rgba(0xFFFFFF12))
+        .hover(|s| s.bg(rgba(0xFFFFFF12)).border_color(rgba(0xFFFFFF22)))
         .active(|s| s.opacity(0.86))
         .tooltip(|window, cx| Tooltip::new("点击进入双栏完整歌词舞台").build(window, cx))
         .on_click(cx.listener(|this, _, _, cx| {
@@ -3154,7 +3029,7 @@ fn render_vinyl_view(
     let right_col = v_flex()
         .flex_1()
         .min_w_0()
-        .max_w(px(520.))
+        .max_w(px(540.))
         .gap(px(if compact { 12. } else { 16. }))
         .child(info_header)
         .child(lyric_card)
@@ -3162,6 +3037,7 @@ fn render_vinyl_view(
         .child(render_core_transport(app, cx))
         .child(render_utility_and_volume(app, cx));
 
+    let deck = render_vinyl_deck(app, cover, disc_sz, cx);
     h_flex()
         .flex_1()
         .w_full()
@@ -3169,19 +3045,37 @@ fn render_vinyl_view(
         .min_w_0()
         .items_center()
         .justify_center()
-        .px(px(if compact { 24. } else { 48. }))
-        .pb(px(if compact { 18. } else { 28. }))
+        .px(px(if compact { 24. } else { 56. }))
+        .pb(px(if app.full_visualizer_enabled {
+            46.
+        } else if compact {
+            20.
+        } else {
+            28.
+        }))
         .pt(px(8.))
         .child(
             h_flex()
                 .w_full()
-                .max_w(px(1160.))
+                .max_w(px(1480.))
                 .h_full()
                 .min_h_0()
                 .items_center()
                 .justify_center()
                 .gap(px(if compact { 28. } else { 56. }))
-                .child(render_vinyl_deck(app, cover, disc_sz, cx))
+                .child(if compact {
+                    deck.into_any_element()
+                } else {
+                    div()
+                        .w(relative(0.46))
+                        .h_full()
+                        .min_h_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(deck)
+                        .into_any_element()
+                })
                 .child(right_col),
         )
         .into_any_element()
@@ -3208,7 +3102,7 @@ fn render_ambient_visualizer(app: &LxPureApp) -> AnyElement {
             .rounded(px(2.))
             .bg(linear_gradient(
                 0.,
-                linear_color_stop(ambient_rgba(ambient.accent_rgb, 0x70), 0.),
+                linear_color_stop(ambient_rgba(ambient.accent_rgb, 0x5A), 0.),
                 linear_color_stop(rgba(0xFFFFFF22), 1.),
             ));
         let bar_el: AnyElement = if is_playing {
@@ -3226,8 +3120,8 @@ fn render_ambient_visualizer(app: &LxPureApp) -> AnyElement {
                             + (t * 5.0 + phase * 2.27).sin() * 0.16
                             + (t + phase * 0.53).sin() * 0.18;
                         let organic = (wave * 0.5 + 0.5).clamp(0.0, 1.0);
-                        let height = 4.0 + envelope * (0.34 + 0.66 * organic) * 34.0;
-                        el.h(px(height.clamp(4.0, 38.0)))
+                        let height = 3.0 + envelope * (0.34 + 0.66 * organic) * 26.0;
+                        el.h(px(height.clamp(3.0, 28.0)))
                     },
                 )
                 .into_any_element()
@@ -3241,7 +3135,7 @@ fn render_ambient_visualizer(app: &LxPureApp) -> AnyElement {
         .bottom_0()
         .left_0()
         .right_0()
-        .h(px(46.))
+        .h(px(36.))
         .px(px(48.))
         .child(bars)
         .into_any_element()
@@ -3272,30 +3166,52 @@ pub fn render_full_player(
     let compact = vp_w < 1040.0;
 
     let stage_content: AnyElement = match app.full_player_tab {
-        FullPlayerTab::Split => h_flex()
-            .flex_1()
-            .w_full()
-            .min_h_0()
-            .min_w_0()
-            .items_center()
-            .justify_center()
-            .px(px(if compact { 24. } else { 48. }))
-            .pb(px(if compact { 18. } else { 28. }))
-            .pt(px(8.))
-            .child(
-                // Centered gallery stage (max 1200px) so 1920px+ ultrawide screens stay balanced!
-                h_flex()
-                    .w_full()
-                    .max_w(px(1200.))
-                    .h_full()
-                    .min_h_0()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(if compact { 28. } else { 56. }))
-                    .child(render_split_left(app, cover.as_deref(), compact, vp_h, cx))
-                    .child(render_lyrics_stage(app, primary_bg, secondary_bg, cx)),
-            )
-            .into_any_element(),
+        FullPlayerTab::Split => {
+            let split_left =
+                render_split_left(app, cover.as_deref(), compact, vp_h, cx).into_any_element();
+            h_flex()
+                .flex_1()
+                .w_full()
+                .min_h_0()
+                .min_w_0()
+                .items_center()
+                .justify_center()
+                .px(px(if compact { 24. } else { 56. }))
+                .pb(px(if app.full_visualizer_enabled {
+                    46.
+                } else if compact {
+                    20.
+                } else {
+                    28.
+                }))
+                .pt(px(8.))
+                .child(
+                    // Wide gallery stage (max 1520px): artwork anchors the left half, lyrics breathe on the right
+                    h_flex()
+                        .w_full()
+                        .max_w(px(1520.))
+                        .h_full()
+                        .min_h_0()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(if compact { 28. } else { 48. }))
+                        .child(if compact {
+                            split_left
+                        } else {
+                            div()
+                                .w(relative(0.43))
+                                .h_full()
+                                .min_h_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(split_left)
+                                .into_any_element()
+                        })
+                        .child(render_lyrics_stage(app, compact, cx)),
+                )
+                .into_any_element()
+        }
         FullPlayerTab::Vinyl => render_vinyl_view(app, cover.as_deref(), compact, vp_h, cx),
         FullPlayerTab::Cover => render_cover_focus_view(app, cover.as_deref(), vp_h, cx),
         FullPlayerTab::AlbumArtist => render_album_artist_view(app, cx),
@@ -3323,68 +3239,36 @@ pub fn render_full_player(
             linear_color_stop(secondary_bg, 1.),
         ))
         .text_color(rgb(0xF8FAFC))
-        // Subtle diagonal accent sheen + 3 slow orbiting aurora orbs (static when paused)
+        // 3 full-bleed slow breathing gradient sheens (static when paused, no hard orb edges)
         .when(fluid, |el| {
             el.child(fluid_sheen_layer(
                 "full-fluid-sheen-a",
-                14,
-                315.,
-                ambient_rgba(ambient.accent_rgb, 0x36),
+                15,
+                120.,
+                ambient_rgba(ambient.accent_rgb, 0x38),
                 ambient_rgba(ambient.primary_rgb, 0x00),
-                0.55,
+                0.62,
                 false,
                 is_playing,
             ))
             .child(fluid_sheen_layer(
                 "full-fluid-sheen-b",
-                19,
-                45.,
-                ambient_rgba(ambient.secondary_rgb, 0x55),
-                ambient_rgba(ambient.accent_rgb, 0x16),
+                21,
+                300.,
+                ambient_rgba(ambient.primary_rgb, 0x52),
+                ambient_rgba(ambient.secondary_rgb, 0x10),
                 1.0,
                 true,
                 is_playing,
             ))
-            .child(render_aurora_orb(
-                "full-aurora-orb-a",
-                560.,
-                16,
-                vp_w,
-                vp_h,
-                0.24,
-                0.30,
-                84.,
-                72.,
-                0.0,
-                ambient_rgba(ambient.accent_rgb, 0xFF),
-                is_playing,
-            ))
-            .child(render_aurora_orb(
-                "full-aurora-orb-b",
-                520.,
-                21,
-                vp_w,
-                vp_h,
-                0.76,
-                0.30,
-                90.,
-                76.,
-                1.7,
-                ambient_rgba(ambient.primary_rgb, 0xFF),
-                is_playing,
-            ))
-            .child(render_aurora_orb(
-                "full-aurora-orb-c",
-                460.,
-                26,
-                vp_w,
-                vp_h,
-                0.50,
-                0.74,
-                78.,
-                70.,
-                3.4,
-                shift_hue_rgb(ambient.secondary_rgb, 0.12),
+            .child(fluid_sheen_layer(
+                "full-fluid-sheen-c",
+                27,
+                210.,
+                shift_hue_rgb(ambient.secondary_rgb, 0.12).opacity(0.42),
+                ambient_rgba(ambient.accent_rgb, 0x00),
+                0.72,
+                false,
                 is_playing,
             ))
         })

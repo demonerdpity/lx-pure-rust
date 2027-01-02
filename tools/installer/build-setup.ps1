@@ -40,7 +40,7 @@ if (-not $SkipBuild) {
     }
 }
 
-$ReleaseExe = Join-Path $RepoRoot "target\release\lx-pure-rust.exe"
+$ReleaseExe = Join-Path $RepoRoot "target\release\sona.exe"
 if (-not (Test-Path $ReleaseExe)) {
     throw "Release binary not found: $ReleaseExe"
 }
@@ -50,7 +50,7 @@ if (Test-Path $StageDir) {
 }
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
-Copy-Item $ReleaseExe (Join-Path $StageDir "lx-pure-rust.exe")
+Copy-Item $ReleaseExe (Join-Path $StageDir "sona.exe")
 
 foreach ($dll in @("lxaudio.dll", "lxmedia.dll", "lxsandbox.dll")) {
     $dllSrc = Join-Path $RepoRoot "runtime\windows-x64\$dll"
@@ -101,13 +101,13 @@ if (-not $Iscc) {
     throw "ISCC.exe (Inno Setup 6) not found"
 }
 
-$IssFile = Join-Path $PSScriptRoot "lx-pure-rust-setup.iss"
+$IssFile = Join-Path $PSScriptRoot "sona-setup.iss"
 & $Iscc "/DAppVersion=$Version" "/DDistDir=$StageDir" $IssFile
 if ($LASTEXITCODE -ne 0) {
     throw "ISCC failed (exit $LASTEXITCODE)"
 }
 
-$InstallerPath = Join-Path $RepoRoot "dist\LXPureRust-$Version-Setup.exe"
+$InstallerPath = Join-Path $RepoRoot "dist\Sona-$Version-Setup.exe"
 if (-not (Test-Path $InstallerPath)) {
     throw "Installer not found: $InstallerPath"
 }
@@ -115,7 +115,7 @@ $Installer = Get-Item $InstallerPath
 $SizeMb = [math]::Round($Installer.Length / 1MB, 2)
 $Sha256 = (Get-FileHash $InstallerPath -Algorithm SHA256).Hash.ToLowerInvariant()
 $ChecksumsPath = Join-Path $RepoRoot "dist\SHA256SUMS.txt"
-$ChecksumsLine = "$Sha256  LXPureRust-$Version-Setup.exe`n"
+$ChecksumsLine = "$Sha256  Sona-$Version-Setup.exe`n"
 [System.IO.File]::WriteAllText($ChecksumsPath, $ChecksumsLine, (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "Checksums: $ChecksumsPath"
 

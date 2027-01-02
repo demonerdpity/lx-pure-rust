@@ -37,9 +37,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WS_POPUP, WS_VISIBLE, GWLP_USERDATA, GWL_EXSTYLE,
 };
 
-const WINDOW_CLASS: &str = "LXPureRustDesktopLyrics";
-const WINDOW_TITLE: &str = "轻雪音乐 · 桌面歌词";
-const FALLBACK_PRIMARY: &str = "轻雪音乐 · 桌面歌词";
+const WINDOW_CLASS: &str = "SonaDesktopLyrics";
+const WINDOW_TITLE: &str = "Sona · 桌面歌词";
+const FALLBACK_PRIMARY: &str = "Sona · 桌面歌词";
 const FONT_FACE: &str = "Microsoft YaHei UI";
 
 const WINDOW_WIDTH: i32 = 860;
@@ -124,7 +124,7 @@ impl DesktopLyricsWindow {
         let (ready_tx, ready_rx) = mpsc::channel();
         let shared_for_thread = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
-            .name("lx-desktop-lyrics".to_string())
+            .name("sona-desktop-lyrics".to_string())
             .spawn(move || {
                 run_ui_thread(ready_tx, initial_pos, initial_state, shared_for_thread, tx);
             })
@@ -564,7 +564,8 @@ fn mask_coverage(mask: &[u8], width: usize, height: usize, x: i32, y: i32) -> f3
     if x < 0 || y < 0 || x >= width as i32 || y >= height as i32 {
         return 0.0;
     }
-    mask[y as usize * width + x as usize] as f32 / 255.0
+    // The mask is a 32bpp BGRA DIB (white text on black), so each pixel spans 4 bytes.
+    mask[(y as usize * width + x as usize) * 4] as f32 / 255.0
 }
 
 fn shadow_coverage(mask: &[u8], width: usize, height: usize, center_x: i32, center_y: i32) -> f32 {
@@ -601,7 +602,7 @@ fn composite_text_mask(
     text_alpha: f32,
     shadow_alpha: f32,
 ) {
-    if width == 0 || height == 0 || dst.len() < width * height * 4 || mask.len() < width * height {
+    if width == 0 || height == 0 || dst.len() < width * height * 4 || mask.len() < width * height * 4 {
         return;
     }
     let pad = if shadow_alpha > 0.0 { 3 } else { 1 };
@@ -831,6 +832,23 @@ impl Renderer {
         self.main.bytes_mut().fill(0);
         if hover_alpha > 0.0 && !state.locked {
             self.render_toolbar(state, hover_alpha, hovered_button);
+        } else if !state.locked {
+            // An invisible 1/255 hit backdrop keeps the layered window responsive to hover
+            // and dragging while the toolbar is hidden; locked mode stays fully click-through.
+            let width = self.width;
+            let height = self.height;
+            let backdrop = (1.0, 1.0, width as f32 - 1.0, height as f32 - 1.0);
+            draw_rounded_panel(
+                self.main.bytes_mut(),
+                width as usize,
+                height as usize,
+                backdrop,
+                17.0,
+                [0, 0, 0],
+                1.0 / 255.0,
+                [0, 0, 0],
+                0.0,
+            );
         }
         self.render_lyrics(state);
         // Make GDI's text rasterization visible in the shared DIB memory before upload.
@@ -954,6 +972,7 @@ impl Renderer {
                     &mut text_rect,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
+                GdiFlush();
             }
         }
     }
@@ -1051,10 +1070,11 @@ impl Renderer {
             SetBkMode(self.scratch.dc, TRANSPARENT as i32);
             SetTextColor(self.scratch.dc, 0x00FF_FFFF);
             DrawTextW(self.scratch.dc, wide.as_ptr(), wide.len() as i32, rect, flags);
+            GdiFlush();
         }
     }
 
-    fn present(&self, hwnd: HWND) -> bool {
+    fn present(&self, hwnd: HWND) -> Result<()> {
         let mut rect = RECT {
             left: 0,
             top: 0,
@@ -1062,7 +1082,10 @@ impl Renderer {
             bottom: 0,
         };
         if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
-            return false;
+            bail!(
+                "获取桌面歌词窗口位置失败（错误码 {}）。",
+                unsafe { GetLastError() }
+            );
         }
         let destination = POINT {
             x: rect.left,
@@ -1081,7 +1104,7 @@ impl Renderer {
         };
         let screen_dc = unsafe { GetDC(std::ptr::null_mut()) };
         if screen_dc.is_null() {
-            return false;
+            bail!("无法获取屏幕设备上下文以更新桌面歌词。");
         }
         let ok = unsafe {
             UpdateLayeredWindow(
@@ -1096,8 +1119,12 @@ impl Renderer {
                 ULW_ALPHA,
             )
         };
+        let last_error = unsafe { GetLastError() };
         unsafe { ReleaseDC(std::ptr::null_mut(), screen_dc) };
-        ok != 0
+        if ok == 0 {
+            bail!("更新桌面歌词分层窗口失败（错误码 {last_error}）。");
+        }
+        Ok(())
     }
 }
 
@@ -1162,13 +1189,10 @@ impl UiState {
         })
     }
 
-    fn render_current(&mut self) {
+    fn render_current(&mut self) -> Result<()> {
         let (width, height) = window_size(&self.state);
         let font_size = clamp_font_size(self.state.font_size);
-        if let Err(err) = self.renderer.ensure(width, height, font_size) {
-            tracing::warn!("无法重建桌面歌词渲染资源：{err:#}");
-            return;
-        }
+        self.renderer.ensure(width, height, font_size)?;
         let hover_alpha = if self.state.locked {
             0.0
         } else {
@@ -1176,7 +1200,13 @@ impl UiState {
         };
         self.renderer
             .render(&self.state, hover_alpha, self.hovered_button);
-        self.renderer.present(self.hwnd);
+        self.renderer.present(self.hwnd)
+    }
+
+    fn render_current_or_warn(&mut self) {
+        if let Err(err) = self.render_current() {
+            tracing::warn!("渲染桌面歌词失败：{err:#}");
+        }
     }
 
     fn drain_pending(&mut self) {
@@ -1220,7 +1250,7 @@ impl UiState {
             (None, None) => {}
         }
         if dirty {
-            self.render_current();
+            self.render_current_or_warn();
         }
     }
 
@@ -1281,7 +1311,7 @@ impl UiState {
             let timer = unsafe { SetTimer(self.hwnd, HOVER_TIMER_ID, HOVER_FRAME_MS, None) };
             if timer == 0 {
                 self.hover_alpha = target;
-                self.render_current();
+                self.render_current_or_warn();
             } else {
                 self.hover_timer_active = true;
             }
@@ -1309,7 +1339,7 @@ impl UiState {
         } else {
             self.hover_alpha += HOVER_STEP * delta.signum();
         }
-        self.render_current();
+        self.render_current_or_warn();
     }
 
     fn on_mouse_move(&mut self, x: i32, y: i32) {
@@ -1354,7 +1384,7 @@ impl UiState {
         let button = hit_toolbar_button(&toolbar_layout(WINDOW_WIDTH), x, y);
         if button != self.hovered_button {
             self.hovered_button = button;
-            self.render_current();
+            self.render_current_or_warn();
         }
     }
 
@@ -1587,10 +1617,19 @@ fn run_ui_thread(
     };
     let hwnd = state.hwnd;
     let ptr = Box::into_raw(Box::new(state));
-    unsafe {
+    let initial_render = unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        (*ptr).render_current();
+        (*ptr).render_current()
+    };
+    if let Err(err) = initial_render {
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Box::from_raw(ptr));
+            DestroyWindow(hwnd);
+        }
+        let _ = ready.send(Err(format!("{err:#}")));
+        return;
     }
     if ready.send(Ok(hwnd as isize)).is_err() {
         unsafe {
@@ -1666,7 +1705,11 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_CAPTURECHANGED => {
-            unsafe { (*ptr).dragging = false };
+            unsafe {
+                (*ptr).dragging = false;
+                (*ptr).hovered = false;
+                (*ptr).pressed_button = None;
+            }
             0
         }
         WM_SETCURSOR => {
@@ -1800,10 +1843,10 @@ mod tests {
         let width = 16usize;
         let height = 12usize;
         let mut dst = vec![0u8; width * height * 4];
-        let mut mask = vec![0u8; width * height];
+        let mut mask = vec![0u8; width * height * 4];
         // Solid glyph pixel on the played side and a half-covered glyph pixel on the unplayed side.
-        mask[4 * width + 4] = 255;
-        mask[4 * width + 6] = 128;
+        mask[(4 * width + 4) * 4] = 255;
+        mask[(4 * width + 6) * 4] = 128;
 
         composite_text_mask(
             &mut dst,
@@ -1863,5 +1906,98 @@ mod tests {
         assert_eq!(hit_toolbar_button(&layout, -10, -10), None);
         assert_eq!(toolbar_label(ToolbarButton::Toggle, true), "|| 暂停");
         assert_eq!(toolbar_label(ToolbarButton::Toggle, false), "> 播放");
+    }
+
+    #[test]
+    fn renderer_draws_visible_lyrics_toolbar_and_hit_backdrop() {
+        let state = sample_state();
+        let (width, height) = window_size(&state);
+        let width_usize = width as usize;
+        let mut renderer = Renderer::new(width, height, state.font_size).expect("创建渲染器失败");
+
+        let primary_height = primary_line_height(state.font_size);
+        let secondary_height = secondary_line_height(secondary_font_size(state.font_size));
+        let top = lyrics_block_top(height, primary_height + secondary_height);
+
+        let count_pixels = |frame: &[u8], region: (i32, i32, i32, i32), min_alpha: u8| {
+            let (x0, y0, x1, y1) = region;
+            let mut count = 0usize;
+            for y in y0.max(0)..y1.min(height) {
+                for x in x0.max(0)..x1.min(width) {
+                    if pixel_at(frame, width_usize, x as usize, y as usize)[3] > min_alpha {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        };
+
+        // Hidden toolbar, unlocked: glyphs are visible and the blank panel is an alpha-1 hit backdrop.
+        renderer.render(&state, 0.0, None);
+        let primary_lit = count_pixels(
+            renderer.main.bytes(),
+            (0, top, width, top + primary_height),
+            128,
+        );
+        assert!(
+            primary_lit > 100,
+            "主歌词区域应存在大量高不透明度像素，实际 {primary_lit}"
+        );
+        let secondary_lit = count_pixels(
+            renderer.main.bytes(),
+            (
+                0,
+                top + primary_height,
+                width,
+                top + primary_height + secondary_height,
+            ),
+            64,
+        );
+        assert!(
+            secondary_lit > 20,
+            "副歌词区域应存在可见像素，实际 {secondary_lit}"
+        );
+        let blank = (
+            (width / 2) as usize,
+            (height - 4) as usize,
+        );
+        assert_eq!(
+            pixel_at(renderer.main.bytes(), width_usize, blank.0, blank.1),
+            [0, 0, 0, 1],
+            "未悬停时圆角底板空白处应为 alpha=1 的不可见命中像素"
+        );
+        assert_eq!(
+            pixel_at(renderer.main.bytes(), width_usize, 0, 0),
+            [0, 0, 0, 0],
+            "圆角之外应保持完全透明"
+        );
+
+        // Hovered toolbar: glass panel and labels are visible.
+        renderer.render(&state, 1.0, None);
+        let layout = toolbar_layout(width);
+        let toolbar_lit = count_pixels(
+            renderer.main.bytes(),
+            (
+                layout.bar.left,
+                layout.bar.top,
+                layout.bar.right,
+                layout.bar.bottom,
+            ),
+            64,
+        );
+        assert!(
+            toolbar_lit > 100,
+            "悬停时工具栏区域应存在可见像素，实际 {toolbar_lit}"
+        );
+
+        // Locked: no hit backdrop, blank pixels stay fully transparent.
+        let mut locked = state.clone();
+        locked.locked = true;
+        renderer.render(&locked, 0.0, None);
+        assert_eq!(
+            pixel_at(renderer.main.bytes(), width_usize, blank.0, blank.1),
+            [0, 0, 0, 0],
+            "锁定时空白处应保持 alpha=0 以保持鼠标穿透"
+        );
     }
 }

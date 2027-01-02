@@ -3293,43 +3293,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lx-pure-rust"
-version = "2.0.0"
-dependencies = [
- "aes 0.8.4",
- "anyhow",
- "base64 0.22.1",
- "cbc 0.1.2",
- "dirs",
- "ecb",
- "flate2",
- "gpui",
- "gpui-component",
- "gpui-kit-assets",
- "gpui_platform",
- "image",
- "libloading",
- "lofty",
- "md-5 0.10.6",
- "percent-encoding",
- "rand 0.9.5",
- "regex",
- "reqwest",
- "rsa",
- "serde",
- "serde_json",
- "sha1",
- "sha2 0.10.9",
- "tracing",
- "tracing-subscriber",
- "tungstenite",
- "url",
- "uuid",
- "walkdir",
- "windows-sys 0.59.0",
-]
-
-[[package]]
 name = "lyon_geom"
 version = "1.0.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5744,6 +5707,43 @@ checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "sona"
+version = "2.1.0"
+dependencies = [
+ "aes 0.8.4",
+ "anyhow",
+ "base64 0.22.1",
+ "cbc 0.1.2",
+ "dirs",
+ "ecb",
+ "flate2",
+ "gpui",
+ "gpui-component",
+ "gpui-kit-assets",
+ "gpui_platform",
+ "image",
+ "libloading",
+ "lofty",
+ "md-5 0.10.6",
+ "percent-encoding",
+ "rand 0.9.5",
+ "regex",
+ "reqwest",
+ "rsa",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.10.9",
+ "tracing",
+ "tracing-subscriber",
+ "tungstenite",
+ "url",
+ "uuid",
+ "walkdir",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

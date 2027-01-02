@@ -1,18 +1,55 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::models::{AudioQuality, PlayMode, PlaylistRecord, Track};
 
 const MAX_RECENT: usize = 200;
 
+/// Resolves the data directory once, migrating a pre-rename install in place.
 pub fn data_root() -> PathBuf {
-    dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("LXPureDeskData")
-        .join("rust-v1")
+    static DATA_ROOT: OnceLock<PathBuf> = OnceLock::new();
+    DATA_ROOT
+        .get_or_init(|| {
+            let local = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
+            resolve_data_root(&local)
+        })
+        .clone()
+}
+
+/// Returns `<local>/Sona/v1`, moving `<local>/LXPureDeskData/rust-v1` when possible.
+/// Any migration failure falls back to the legacy directory so data is never lost.
+fn resolve_data_root(local: &Path) -> PathBuf {
+    let new_root = local.join("Sona").join("v1");
+    if new_root.exists() {
+        return new_root;
+    }
+    let legacy_root = local.join("LXPureDeskData").join("rust-v1");
+    if !legacy_root.exists() {
+        return new_root;
+    }
+    if let Err(err) = std::fs::create_dir_all(local.join("Sona")) {
+        tracing::warn!(
+            "failed to create {}: {err}; keeping legacy data dir {}",
+            local.join("Sona").display(),
+            legacy_root.display()
+        );
+        return legacy_root;
+    }
+    match std::fs::rename(&legacy_root, &new_root) {
+        Ok(()) => new_root,
+        Err(err) => {
+            tracing::warn!(
+                "failed to migrate {} to {}: {err}; keeping legacy data dir",
+                legacy_root.display(),
+                new_root.display()
+            );
+            legacy_root
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -331,6 +368,35 @@ mod tests {
 
         assert_eq!(data.create_playlist("   ").is_empty(), false);
         assert_eq!(data.playlists[0].name, "新建歌单");
+    }
+
+    #[test]
+    fn data_root_uses_new_path_for_fresh_install() {
+        let base = temp_dir("data_root_fresh");
+        assert_eq!(resolve_data_root(&base), base.join("Sona").join("v1"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn data_root_migrates_legacy_dir_preserving_files() {
+        let base = temp_dir("data_root_migrate");
+        let legacy = base.join("LXPureDeskData").join("rust-v1");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("library.json"), b"{\"volume\":0.42}").unwrap();
+
+        let migrated = resolve_data_root(&base);
+        assert_eq!(migrated, base.join("Sona").join("v1"));
+        assert_eq!(
+            std::fs::read(migrated.join("library.json")).unwrap(),
+            b"{\"volume\":0.42}"
+        );
+        assert!(!legacy.exists());
+
+        // An existing new root always wins, even if a legacy dir reappears.
+        std::fs::create_dir_all(&legacy).unwrap();
+        assert_eq!(resolve_data_root(&base), migrated);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

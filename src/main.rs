@@ -20,7 +20,7 @@ fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "lx_pure_rust=info".into()),
+                .unwrap_or_else(|_| "sona=info".into()),
         )
         .init();
 
@@ -32,7 +32,7 @@ fn main() {
 
         let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
         let mut titlebar = TitleBar::title_bar_options();
-        titlebar.title = Some("轻雪音乐".into());
+        titlebar.title = Some("Sona".into());
         let options = WindowOptions {
             titlebar: Some(titlebar),
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -77,7 +77,7 @@ mod tests {
         let _outputs = api.list_devices(false);
         let _inputs = api.list_devices(true);
 
-        let tmp = std::env::temp_dir().join("lx_pure_rust_pitch_test");
+        let tmp = std::env::temp_dir().join("sona_pitch_test");
         let _ = std::fs::create_dir_all(&tmp);
         let in_pcm = tmp.join("in.pcm");
         let out_pcm = tmp.join("out.pcm");

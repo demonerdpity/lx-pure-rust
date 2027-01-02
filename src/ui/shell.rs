@@ -1,7 +1,8 @@
 use gpui::{
     Animation, AnimationExt, AnyElement, App, AppContext, BoxShadow, ClickEvent, Context, Entity,
-    FocusHandle, Focusable, FontWeight, ImageCache, ImageCacheError, ImageCacheItem,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ObjectFit, ParentElement, Render,
+    FocusHandle, Focusable, FontWeight, Image, ImageCache, ImageCacheError, ImageCacheItem,
+    ImageFormat, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ObjectFit,
+    ParentElement, Render,
     RenderImage, Resource, SharedString, StatefulInteractiveElement, Styled, StyledImage,
     Subscription, UniformListScrollHandle, Window, WindowControlArea, div, image_cache, img,
     linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, relative, rgb, rgba,
@@ -19,8 +20,8 @@ use gpui_kit_assets::IconName;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::core::catalog::{ensure_cached_cover, fetch_lyrics};
@@ -55,6 +56,30 @@ use crate::ui::player_full::{play_mode_icon, render_cover_art, render_full_playe
 use crate::ui::theme::{AccentPreset, LxPalette, sync_gpui_theme};
 
 const MAX_GPU_CACHED_IMAGES: usize = 72;
+
+/// Sona adaptive brand icon: obsidian plate on dark UI, warm porcelain on light UI.
+fn sona_brand_image(is_dark: bool) -> Arc<Image> {
+    static DARK: OnceLock<Arc<Image>> = OnceLock::new();
+    static LIGHT: OnceLock<Arc<Image>> = OnceLock::new();
+    if is_dark {
+        DARK.get_or_init(|| {
+            Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                include_bytes!("../../assets/brand/sona-icon-dark.png").to_vec(),
+            ))
+        })
+        .clone()
+    } else {
+        LIGHT
+            .get_or_init(|| {
+                Arc::new(Image::from_bytes(
+                    ImageFormat::Png,
+                    include_bytes!("../../assets/brand/sona-icon-light.png").to_vec(),
+                ))
+            })
+            .clone()
+    }
+}
 
 /// Index cell content shared by local/playlist and online song rows:
 /// - current & playing: 3 animated equalizer bars
@@ -614,7 +639,7 @@ impl LxPureApp {
             ),
             cx,
         );
-        if let (Some(hwnd), Ok(api)) = (find_window_by_title("轻雪音乐"), NativeMediaApi::global()) {
+        if let (Some(hwnd), Ok(api)) = (find_window_by_title("Sona"), NativeMediaApi::global()) {
             api.set_window_chrome(hwnd, library.is_dark, true);
         }
 
@@ -630,7 +655,7 @@ impl LxPureApp {
         let collection_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("在当前列表中搜索歌名、歌手或专辑…"));
         let cover_image_cache = BoundedImageCache::new(cx);
-        let cached_hwnd = find_window_by_title("轻雪音乐");
+        let cached_hwnd = find_window_by_title("Sona");
         let source_url_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("粘贴 LX 自定义音源 .js 链接（支持 GitHub）…")
         });
@@ -952,7 +977,7 @@ impl LxPureApp {
         };
         app.refresh_storage_stats();
         if app.library.desktop_lyrics_enabled {
-            app.sync_desktop_lyrics_window();
+            let _ = app.sync_desktop_lyrics_window();
         }
         app
     }
@@ -1468,15 +1493,17 @@ impl LxPureApp {
             self.library.desktop_lyrics_locked = false;
         }
         self.save_library();
-        self.sync_desktop_lyrics_window();
-        self.show_toast(
-            if self.library.desktop_lyrics_enabled {
-                "已开启桌面悬浮歌词（悬停可拖动或锁定穿透）"
-            } else {
-                "已关闭桌面悬浮歌词"
-            },
-            cx,
-        );
+        match self.sync_desktop_lyrics_window() {
+            Ok(()) => self.show_toast(
+                if self.library.desktop_lyrics_enabled {
+                    "已开启桌面悬浮歌词（悬停可拖动或锁定穿透）"
+                } else {
+                    "已关闭桌面悬浮歌词"
+                },
+                cx,
+            ),
+            Err(err) => self.show_toast(format!("桌面歌词启动失败：{err}"), cx),
+        }
     }
 
     pub fn set_desktop_lyrics_locked(&mut self, locked: bool, cx: &mut Context<Self>) {
@@ -1503,7 +1530,7 @@ impl LxPureApp {
         self.last_desktop_lyrics_key.clear();
     }
 
-    pub(crate) fn sync_desktop_lyrics_window(&mut self) {
+    pub(crate) fn sync_desktop_lyrics_window(&mut self) -> Result<(), String> {
         if self.library.desktop_lyrics_enabled {
             if self.desktop_lyrics.is_none() {
                 let init = self.build_desktop_lyrics_state();
@@ -1514,8 +1541,11 @@ impl LxPureApp {
                         self.last_desktop_lyrics_key.clear();
                     }
                     Err(err) => {
-                        tracing::warn!("Desktop lyrics window failed to open: {err:#}");
+                        let msg = format!("{err:#}");
+                        tracing::warn!("Desktop lyrics window failed to open: {msg}");
                         self.library.desktop_lyrics_enabled = false;
+                        self.save_library();
+                        return Err(msg);
                     }
                 }
             }
@@ -1525,6 +1555,7 @@ impl LxPureApp {
             self.desktop_lyrics_rx = None;
             self.last_desktop_lyrics_key.clear();
         }
+        Ok(())
     }
 
     fn build_desktop_lyrics_state(&self) -> DesktopLyricsState {
@@ -1574,7 +1605,7 @@ impl LxPureApp {
                     .current_track
                     .as_ref()
                     .map(|t| format!("{} — {}", t.title, t.artist))
-                    .unwrap_or_else(|| "轻雪音乐 · 桌面歌词".to_string());
+                    .unwrap_or_else(|| "Sona · 桌面歌词".to_string());
                 (title, String::new(), 0.0)
             }
         };
@@ -1644,7 +1675,7 @@ impl LxPureApp {
                     self.library.desktop_lyrics_enabled = false;
                     self.library.desktop_lyrics_locked = false;
                     self.save_library();
-                    self.sync_desktop_lyrics_window();
+                    let _ = self.sync_desktop_lyrics_window();
                     cx.notify();
                 }
                 DesktopLyricsCommand::PositionChanged(x, y) => {
@@ -1885,7 +1916,7 @@ impl LxPureApp {
         cx: &mut Context<Self>,
     ) {
         let hwnd = self.cached_hwnd.or_else(|| {
-            let found = find_window_by_title("轻雪音乐");
+            let found = find_window_by_title("Sona");
             self.cached_hwnd = found;
             found
         });
@@ -1915,7 +1946,7 @@ impl LxPureApp {
     fn restore_from_tray(&mut self, cx: &mut Context<Self>) {
         if let Some(hwnd) = self
             .cached_hwnd
-            .or_else(|| find_window_by_title("轻雪音乐"))
+            .or_else(|| find_window_by_title("Sona"))
         {
             self.cached_hwnd = Some(hwnd);
             restore_window(hwnd);
@@ -2136,7 +2167,7 @@ impl LxPureApp {
         // 2. Detect minimized state so minimized taskbar playback also trims RAM & skips UI repaints
         if !self.window_hidden {
             let hwnd = self.cached_hwnd.or_else(|| {
-                let h = find_window_by_title("轻雪音乐");
+                let h = find_window_by_title("Sona");
                 self.cached_hwnd = h;
                 h
             });
@@ -2542,7 +2573,7 @@ impl LxPureApp {
         );
         let p = self.palette();
         sync_gpui_theme(p, cx);
-        if let (Some(hwnd), Ok(api)) = (find_window_by_title("轻雪音乐"), NativeMediaApi::global()) {
+        if let (Some(hwnd), Ok(api)) = (find_window_by_title("Sona"), NativeMediaApi::global()) {
             api.set_window_chrome(hwnd, self.library.is_dark, true);
         }
         self.save_library();
@@ -2683,29 +2714,17 @@ impl LxPureApp {
                             .items_center()
                             .gap(px(8.))
                             .child(
-                                div()
+                                img(sona_brand_image(p.is_dark))
                                     .size(px(24.))
                                     .rounded(px(7.))
-                                    .bg(linear_gradient(
-                                        135.,
-                                        linear_color_stop(p.accent, 0.),
-                                        linear_color_stop(p.accent.opacity(0.65), 1.),
-                                    ))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        Icon::new(IconName::Music2)
-                                            .size(px(13.))
-                                            .text_color(p.accent_fg),
-                                    ),
+                                    .object_fit(ObjectFit::Cover),
                             )
                             .child(
                                 div()
                                     .text_size(px(13.5))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(p.text_primary)
-                                    .child("轻雪音乐"),
+                                    .child("Sona"),
                             ),
                     )
                     .child(
@@ -3782,24 +3801,12 @@ impl LxPureApp {
         let Some((track, queue, cover)) = hero else {
             return card
                 .child(
-                    div()
+                    img(sona_brand_image(p.is_dark))
                         .flex_shrink_0()
                         .size(px(128.))
-                        .rounded(px(16.))
-                        .shadow_xl()
-                        .bg(linear_gradient(
-                            135.,
-                            linear_color_stop(rgb(0x38BDF8), 0.),
-                            linear_color_stop(rgb(0x6366F1), 1.),
-                        ))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            Icon::new(IconName::Music2)
-                                .size(px(46.))
-                                .text_color(rgb(0xFFFFFF)),
-                        ),
+                        .rounded(px(28.))
+                        .object_fit(ObjectFit::Cover)
+                        .shadow_xl(),
                 )
                 .child(
                     v_flex()
@@ -3829,7 +3836,7 @@ impl LxPureApp {
                                                 .text_size(px(11.))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(p.accent)
-                                                .child("轻雪音乐"),
+                                                .child("Sona"),
                                         ),
                                 ),
                         )
@@ -3843,7 +3850,7 @@ impl LxPureApp {
                                 .text_size(px(22.))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(p.text_primary)
-                                .child("开始你的轻雪音乐之旅"),
+                                .child("开始你的 Sona 音乐之旅"),
                         )
                         .child(
                             div()
@@ -6583,7 +6590,7 @@ impl LxPureApp {
         let is_fav = track.is_some_and(|t| self.library.is_favorite(&t.id));
         let title_str = track
             .map(|t| t.title.clone())
-            .unwrap_or_else(|| "轻雪音乐 · 就绪".to_string());
+            .unwrap_or_else(|| "Sona · 就绪".to_string());
         let cover = track.and_then(|t| self.resolved_cover_for(t));
         let track_for_pl = track.cloned();
         let quality_pill = track.map(|t| {

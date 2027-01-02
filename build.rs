@@ -1,4 +1,4 @@
-// Embed the Windows app icon and version metadata into lx-pure-rust.exe.
+// Embed the Windows app icon and version metadata into sona.exe.
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -38,12 +38,12 @@ BEGIN
   BEGIN
     BLOCK "040904B0"
     BEGIN
-      VALUE "CompanyName", "LX Pure Music"
-      VALUE "FileDescription", "LX Pure Music (Rust)"
+      VALUE "CompanyName", "Sona"
+      VALUE "FileDescription", "Sona Music Player"
       VALUE "FileVersion", "{version_dot}"
-      VALUE "InternalName", "lx-pure-rust"
-      VALUE "OriginalFilename", "lx-pure-rust.exe"
-      VALUE "ProductName", "LX Pure Music"
+      VALUE "InternalName", "sona"
+      VALUE "OriginalFilename", "sona.exe"
+      VALUE "ProductName", "Sona"
       VALUE "ProductVersion", "{version_dot}"
     END
   END
@@ -56,9 +56,9 @@ END
     );
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let rc_path = out_dir.join("lx_pure_rust.rc");
-    let res_path = out_dir.join("lx_pure_rust.res");
-    fs::write(&rc_path, rc_source).expect("failed to write lx_pure_rust.rc");
+    let rc_path = out_dir.join("sona.rc");
+    let res_path = out_dir.join("sona.res");
+    fs::write(&rc_path, rc_source).expect("failed to write sona.rc");
 
     let output = Command::new(&rc_exe)
         .arg("/nologo")

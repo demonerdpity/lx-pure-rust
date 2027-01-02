@@ -1,14 +1,14 @@
-﻿; Modern Windows 11 Setup script for 轻雪音乐 (LX Pure Rust)
+; Modern Windows 11 Setup script for Sona
 ; Built with Inno Setup 6.7+ (WizardStyle=modern dynamic)
 
 #ifndef AppVersion
   #define AppVersion "0.1.0"
 #endif
 
-#define AppName "轻雪音乐"
-#define AppNameEn "LXPureRust"
-#define AppExeName "lx-pure-rust.exe"
-#define AppPublisher "LX Pure Music"
+#define AppName "Sona"
+#define AppNameEn "Sona"
+#define AppExeName "sona.exe"
+#define AppPublisher "Sona"
 #define AppURL "https://github.com/demonerdpity/lx-pure-rust"
 #ifndef DistDir
 #define DistDir "..\..\target\setup-stage"
@@ -30,10 +30,10 @@ PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\..\dist
-OutputBaseFilename=LXPureRust-{#AppVersion}-Setup
+OutputBaseFilename=Sona-{#AppVersion}-Setup
 SetupIconFile=..\..\assets\app-icon.ico
 UninstallDisplayIcon={app}\{#AppExeName}
-UninstallDisplayName={#AppName} (Rust)
+UninstallDisplayName={#AppName}
 Compression=lzma2/ultra64
 SolidCompression=yes
 LZMAUseSeparateProcess=yes
@@ -66,6 +66,9 @@ chinesesimplified.ButtonNext=立即安装
 chinesesimplified.FinishedHeadingLabel={#AppName} 安装完成
 chinesesimplified.FinishedLabelNoIcons={#AppName} {#AppVersion} 已就绪，现在即可畅听音乐。
 chinesesimplified.FinishedLabel={#AppName} {#AppVersion} 已安装到你的电脑。
+
+[InstallDelete]
+Type: files; Name: "{app}\lx-pure-rust.exe"
 
 [Files]
 Source: "{#DistDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

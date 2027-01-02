@@ -14,7 +14,7 @@ pub const REPO_NAME: &str = "lx-pure-rust";
 const CHANNEL_ENABLED: bool = true;
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const USER_AGENT: &str = "LXPureRust";
+const USER_AGENT: &str = "Sona";
 const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_METADATA_BYTES: usize = 1_000_000;
 const CHECKSUMS_FILE_NAME: &str = "SHA256SUMS.txt";
@@ -77,7 +77,7 @@ fn setup_installer_names(tag: &str) -> Option<[String; 1]> {
     let (major, minor, patch) = parse_semver(tag)?;
     let version = format!("{major}.{minor}.{patch}");
     Some([
-        format!("LXPureRust-{version}-Setup.exe"),
+        format!("Sona-{version}-Setup.exe"),
     ])
 }
 
@@ -613,7 +613,7 @@ where
         let client = reqwest::blocking::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(15))
-            .user_agent("LXPureRustUpdate")
+            .user_agent("SonaUpdate")
             .no_gzip()
             .no_deflate()
             .build()
@@ -735,7 +735,7 @@ pub fn open_release_page(url: &str) -> Result<()> {
 
 pub fn launch_installer(path: &Path) -> Result<()> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let valid = name.strip_prefix("LXPureRust-").and_then(|s| s.strip_suffix("-Setup.exe"))
+    let valid = name.strip_prefix("Sona-").and_then(|s| s.strip_suffix("-Setup.exe"))
         .is_some_and(|tag| is_setup_installer_name(tag, name));
     if !CHANNEL_ENABLED || !valid || !path.is_file() {
         bail!("安装包文件无效，未启动安装程序。");
@@ -860,13 +860,13 @@ mod tests {
         );
 
         let digest = format!("sha256:{}", "AB".repeat(32));
-        let url = "https://github.com/demonerdpity/lx-pure-rust/releases/download/v0.6.12/LXPureRust-0.6.12-Setup.exe";
+        let url = "https://github.com/demonerdpity/lx-pure-rust/releases/download/v0.6.12/Sona-0.6.12-Setup.exe";
         let available = evaluate_release(
             "0.1.0",
             &release_json(
                 "v0.6.12",
                 json!([{
-                    "name": "LXPureRust-0.6.12-Setup.exe",
+                    "name": "Sona-0.6.12-Setup.exe",
                     "browser_download_url": url,
                     "size": 4096,
                     "digest": digest,
@@ -881,7 +881,7 @@ mod tests {
                     .to_string(),
                 installer: ReleaseInstaller {
                     tag: "v0.6.12".to_string(),
-                    name: "LXPureRust-0.6.12-Setup.exe".to_string(),
+                    name: "Sona-0.6.12-Setup.exe".to_string(),
                     url: url.to_string(),
                     size: 4096,
                     sha256: "ab".repeat(32),
@@ -889,13 +889,13 @@ mod tests {
             }
         );
 
-        let rust_url = "https://github.com/demonerdpity/lx-pure-rust/releases/download/v0.6.12/LXPureRust-0.6.12-Setup.exe";
+        let rust_url = "https://github.com/demonerdpity/lx-pure-rust/releases/download/v0.6.12/Sona-0.6.12-Setup.exe";
         let available_rust = evaluate_release(
             "0.1.0",
             &release_json(
                 "v0.6.12",
                 json!([{
-                    "name": "LXPureRust-0.6.12-Setup.exe",
+                    "name": "Sona-0.6.12-Setup.exe",
                     "browser_download_url": rust_url,
                     "size": 2048,
                     "digest": format!("sha256:{}", "CD".repeat(32)),
@@ -905,7 +905,7 @@ mod tests {
         assert!(matches!(
             available_rust,
             UpdateCheckResult::Available { ref installer, .. }
-                if installer.name == "LXPureRust-0.6.12-Setup.exe"
+                if installer.name == "Sona-0.6.12-Setup.exe"
                     && installer.sha256 == "cd".repeat(32)
         ));
 
@@ -919,8 +919,8 @@ mod tests {
             &release_json(
                 "v0.6.12",
                 json!([{
-                    "name": "LXPureRust-0.6.12-Setup.exe",
-                    "browser_download_url": "https://evil.example/LXPureRust-0.6.12-Setup.exe",
+                    "name": "Sona-0.6.12-Setup.exe",
+                    "browser_download_url": "https://evil.example/Sona-0.6.12-Setup.exe",
                     "size": 4096,
                     "digest": digest,
                 }]),
@@ -932,7 +932,7 @@ mod tests {
             &release_json(
                 "v0.6.12",
                 json!([{
-                    "name": "LXPureRust-0.6.12-Setup.exe",
+                    "name": "Sona-0.6.12-Setup.exe",
                     "browser_download_url": url,
                     "size": 4096,
                 }]),
@@ -944,7 +944,7 @@ mod tests {
             &release_json(
                 "v0.6.12",
                 json!([{
-                    "name": "LXPureRust-0.6.12-Setup.exe",
+                    "name": "Sona-0.6.12-Setup.exe",
                     "browser_download_url": url,
                     "size": 0,
                     "digest": digest,
@@ -981,15 +981,15 @@ mod tests {
     fn rejects_desktop_channel_assets() {
         let name = "LXPureDesk-1.2.3-Setup.exe";
         assert!(!is_official_installer_url("v1.2.3", name, &format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/download/v1.2.3/{name}")));
-        assert!(!is_official_installer_url("v1.2.3", "LXPureRust-1.2.3-Setup.exe", "https://github.com/demonerdpity/lx-pure-desktop/releases/download/v1.2.3/LXPureRust-1.2.3-Setup.exe"));
+        assert!(!is_official_installer_url("v1.2.3", "Sona-1.2.3-Setup.exe", "https://github.com/demonerdpity/lx-pure-desktop/releases/download/v1.2.3/Sona-1.2.3-Setup.exe"));
         assert!(CHANNEL_ENABLED);
         assert!(matches!(check_latest_release("bad"), UpdateCheckResult::Unavailable(_)));
     }
 
     #[test]
     fn official_installer_url_validation() {
-        let name = "LXPureRust-0.6.12-Setup.exe";
-        let url = "https://github.com/demonerdpity/lx-pure-rust/releases/download/v0.6.12/LXPureRust-0.6.12-Setup.exe";
+        let name = "Sona-0.6.12-Setup.exe";
+        let url = "https://github.com/demonerdpity/lx-pure-rust/releases/download/v0.6.12/Sona-0.6.12-Setup.exe";
         assert!(is_official_installer_url("v0.6.12", name, url));
         assert!(is_official_installer_url(
             "0.6.12",
@@ -998,13 +998,13 @@ mod tests {
         ));
         assert!(is_official_installer_url(
             "v0.6.12",
-            "LXPureRust-0.6.12-Setup.exe",
-            "https://github.com/demonerdpity/lx-pure-rust/releases/download/v0.6.12/LXPureRust-0.6.12-Setup.exe"
+            "Sona-0.6.12-Setup.exe",
+            "https://github.com/demonerdpity/lx-pure-rust/releases/download/v0.6.12/Sona-0.6.12-Setup.exe"
         ));
         assert!(!is_official_installer_url("v0.6.13", name, url));
         assert!(!is_official_installer_url(
             "v0.6.12",
-            "LXPureRust-0.6.12-Setup.exe.exe",
+            "Sona-0.6.12-Setup.exe.exe",
             url
         ));
         assert!(!is_official_installer_url(
@@ -1029,7 +1029,7 @@ mod tests {
     #[test]
     fn asset_redirect_host_validation() {
         assert!(is_allowed_asset_redirect(
-            "https://github.com/demonerdpity/lx-pure-rust/releases/download/v0.6.12/LXPureRust-0.6.12-Setup.exe"
+            "https://github.com/demonerdpity/lx-pure-rust/releases/download/v0.6.12/Sona-0.6.12-Setup.exe"
         ));
         assert!(is_allowed_asset_redirect(
             "https://release-assets.githubusercontent.com/github-production-release-asset/123/abc?sig=x"
@@ -1088,7 +1088,7 @@ mod tests {
         ]);
         let installer = ReleaseInstaller {
             tag: "v1.2.3".into(),
-            name: "LXPureRust-1.2.3-Setup.exe".into(),
+            name: "Sona-1.2.3-Setup.exe".into(),
             url: format!("{base}/start"),
             size: payload.len() as u64,
             sha256: sha,
@@ -1125,7 +1125,7 @@ mod tests {
         let (base, handle) = spawn_http_server(vec![ok_response(&payload)]);
         let installer = ReleaseInstaller {
             tag: "v1.2.3".into(),
-            name: "LXPureRust-1.2.3-Setup.exe".into(),
+            name: "Sona-1.2.3-Setup.exe".into(),
             url: format!("{base}/file"),
             size: payload.len() as u64,
             sha256: "0".repeat(64),
@@ -1159,7 +1159,7 @@ mod tests {
         let (base, handle) = spawn_http_server(vec![ok_response(&payload)]);
         let installer = ReleaseInstaller {
             tag: "v1.2.3".into(),
-            name: "LXPureRust-1.2.3-Setup.exe".into(),
+            name: "Sona-1.2.3-Setup.exe".into(),
             url: format!("{base}/file"),
             size: 999,
             sha256: sha,
@@ -1189,8 +1189,8 @@ mod tests {
         let dir = temp_dir("download_metadata");
         let installer = ReleaseInstaller {
             tag: "v1.2.3".into(),
-            name: "LXPureRust-1.2.3-Setup.exe".into(),
-            url: "https://evil.example/LXPureRust-1.2.3-Setup.exe".into(),
+            name: "Sona-1.2.3-Setup.exe".into(),
+            url: "https://evil.example/Sona-1.2.3-Setup.exe".into(),
             size: 10,
             sha256: "0".repeat(64),
         };
@@ -1268,7 +1268,7 @@ mod tests {
     #[test]
     fn checksums_parsing_handles_formats_and_rejects_invalid() {
         let hash = "ab".repeat(32);
-        let name = "LXPureRust-0.6.12-Setup.exe";
+        let name = "Sona-0.6.12-Setup.exe";
         assert_eq!(
             parse_sha256sums(&format!("{hash}  {name}\n"), name),
             Some(hash.clone())
@@ -1309,7 +1309,7 @@ mod tests {
     #[test]
     fn web_fallback_resolves_available_installer() {
         let hash = "ab".repeat(32);
-        let name = "LXPureRust-0.6.12-Setup.exe";
+        let name = "Sona-0.6.12-Setup.exe";
         let checksums = format!("{hash} *{name}\n");
         let (base, handle) = spawn_http_server(vec![
             redirect_response(

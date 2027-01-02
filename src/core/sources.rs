@@ -206,7 +206,7 @@ pub fn fetch_script_from_url(raw_url: &str) -> Result<(String, String)> {
         .context("无法初始化网络客户端")?;
     let response = client
         .get(&normalized_url)
-        .header(reqwest::header::USER_AGENT, "LXPure/1.1")
+        .header(reqwest::header::USER_AGENT, "Sona/2.0")
         .header(
             reqwest::header::ACCEPT,
             "text/plain, application/javascript, application/json, application/octet-stream;q=0.8",

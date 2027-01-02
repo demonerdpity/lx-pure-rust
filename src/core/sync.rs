@@ -28,7 +28,7 @@ use super::models::{MusicSource, PlaylistRecord, QualityInfo, Track};
 
 const LX_HELLO: &str = "Hello~::^-^::~v4~";
 const AUTH_PREFIX: &str = "lx-music auth::";
-const DEVICE_LABEL: &str = "轻雪音乐 Desktop";
+const DEVICE_LABEL: &str = "Sona Desktop";
 const ID_PREFIX: &str = "OjppZDo6";
 const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HTTP_BYTES: usize = 32 * 1024;
@@ -1150,7 +1150,7 @@ mod tests {
     #[test]
     fn aes_128_ecb_round_trip_with_pkcs7() {
         let key = BASE64.encode([7u8; 16]);
-        let plain = "lx-music auth::轻雪音乐 Desktop";
+        let plain = "lx-music auth::Sona Desktop";
         let encrypted = aes_ecb_encrypt(plain, &key).unwrap();
         assert_ne!(encrypted, plain);
         assert_eq!(aes_ecb_decrypt(&encrypted, &key).unwrap(), plain);
@@ -1168,7 +1168,7 @@ mod tests {
         let mut rng = CryptoRngBridge;
         let key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
         let public = key.to_public_key();
-        let message = "lx-music auth::\n{\"clientId\":\"c1\"}\n轻雪音乐 Desktop";
+        let message = "lx-music auth::\n{\"clientId\":\"c1\"}\nSona Desktop";
         let cipher = public
             .encrypt(&mut rng, Oaep::new::<sha1::Sha1>(), message.as_bytes())
             .unwrap();

@@ -1,0 +1,18 @@
+<svg width="256" height="256" viewBox="0 0 128 128" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <radialGradient id="bg-dark" cx="30%" cy="25%" r="85%">
+      <stop offset="0%" stop-color="#271E22"/>
+      <stop offset="55%" stop-color="#141013"/>
+      <stop offset="100%" stop-color="#09080A"/>
+    </radialGradient>
+    <linearGradient id="cop-dark" x1="20" y1="30" x2="108" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFE4C4"/>
+      <stop offset="45%" stop-color="#F29E6B"/>
+      <stop offset="100%" stop-color="#E05D68"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bg-dark)"/>
+  <rect x="5" y="5" width="118" height="118" rx="27" stroke="#F29E6B" stroke-opacity="0.30" stroke-width="1.5"/>
+  <path d="M60 32C46 24 27 32 30 48C33 62 56 62 56 76C56 89 39 95 27 87C38 77 56 71 67 71L74 52L83 84L92 61L98 71H106" stroke="#E05D68" stroke-opacity="0.24" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M60 32C46 24 27 32 30 48C33 62 56 62 56 76C56 89 39 95 27 87C38 77 56 71 67 71L74 52L83 84L92 61L98 71H106" stroke="url(#cop-dark)" stroke-width="6.8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
